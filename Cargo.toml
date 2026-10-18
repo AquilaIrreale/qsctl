@@ -1,0 +1,14 @@
+[package]
+name = "qsctl"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ukey2_rs = { git = "https://beto-core.googlesource.com/beto-core.git", branch = "main" }
+ukey2_connections = { git = "https://beto-core.googlesource.com/beto-core.git", branch = "main" }
+mdns-sd = "0.21.5"
+base64 = "0.23.1"
+derive_more = { version = "2", features = ["display"] }
+anyhow = "1"
+getter-methods = "2"
+bitfield-struct = "0.13"
