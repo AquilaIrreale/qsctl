@@ -35,22 +35,33 @@ pub fn bytes_payload(id: i64, data: &[u8]) -> [OfflineFrame; 2] {
 }
 
 /// Frame carrying the chunk of file payload `id` that starts at `offset`.
-pub fn file_chunk(id: i64, total_size: i64, offset: i64, body: Vec<u8>) -> OfflineFrame {
-    chunk_frame(file_header(id, total_size), offset, body, false)
+///
+/// Sizes and offsets are `int64` on the wire; `total_size` must fit.
+pub fn file_chunk(id: i64, total_size: u64, offset: u64, body: Vec<u8>) -> OfflineFrame {
+    chunk_frame(file_header(id, total_size), wire_size(offset), body, false)
 }
 
 /// Frame ending file payload `id`, after all its chunks.
-pub fn file_end(id: i64, total_size: i64) -> OfflineFrame {
-    chunk_frame(file_header(id, total_size), total_size, Vec::new(), true)
+pub fn file_end(id: i64, total_size: u64) -> OfflineFrame {
+    chunk_frame(
+        file_header(id, total_size),
+        wire_size(total_size),
+        Vec::new(),
+        true,
+    )
 }
 
-fn file_header(id: i64, total_size: i64) -> PayloadHeader {
+fn file_header(id: i64, total_size: u64) -> PayloadHeader {
     PayloadHeader {
         id: Some(id),
         r#type: Some(PayloadType::File.into()),
-        total_size: Some(total_size),
+        total_size: Some(wire_size(total_size)),
         ..Default::default()
     }
+}
+
+fn wire_size(size: u64) -> i64 {
+    i64::try_from(size).expect("file sizes are checked to fit in int64")
 }
 
 fn chunk_frame(header: PayloadHeader, offset: i64, body: Vec<u8>, last: bool) -> OfflineFrame {

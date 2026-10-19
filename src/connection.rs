@@ -224,12 +224,20 @@ impl SecureConnection {
         }
     }
 
-    /// Sends the first `size` bytes of `contents` as file payload `id`.
+    /// Sends the first `size` bytes of `contents` as file payload `id`, calling
+    /// `on_chunk` with the length of each chunk once it is sent.
     ///
     /// Incoming frames are left unread meanwhile: a peer only times out a
     /// connection it hears nothing from, and the chunks keep it hearing from us.
-    pub fn send_file(&mut self, id: i64, contents: impl Read, size: u64) -> anyhow::Result<()> {
-        let total_size = i64::try_from(size).context("file too large")?;
+    pub fn send_file(
+        &mut self,
+        id: i64,
+        contents: impl Read,
+        size: u64,
+        mut on_chunk: impl FnMut(u64),
+    ) -> anyhow::Result<()> {
+        // Sizes travel as int64, which the frame builders rely on.
+        i64::try_from(size).context("file too large")?;
         let mut contents = contents.take(size);
         let mut offset = 0;
         loop {
@@ -240,14 +248,15 @@ impl SecureConnection {
             if body.is_empty() {
                 break;
             }
-            let len = i64::try_from(body.len()).expect("chunk fits in i64");
-            self.write_message(&file_chunk(id, total_size, offset, body))?;
+            let len = body.len() as u64;
+            self.write_message(&file_chunk(id, size, offset, body))?;
             offset += len;
+            on_chunk(len);
         }
-        if offset != total_size {
+        if offset != size {
             bail!("file shrank while sending: read {offset} of {size} bytes");
         }
-        self.write_message(&file_end(id, total_size))
+        self.write_message(&file_end(id, size))
     }
 
     /// Waits for the peer to hang up, answering keep-alives meanwhile, then
@@ -602,9 +611,13 @@ mod tests {
         });
         let (_, mut connection) = connect(addr);
 
+        let mut chunks = Vec::new();
         connection
-            .send_file(4, contents.as_slice(), contents.len() as u64)
+            .send_file(4, contents.as_slice(), contents.len() as u64, |len| {
+                chunks.push(len);
+            })
             .unwrap();
+        assert_eq!(chunks, [FILE_CHUNK_LEN, FILE_CHUNK_LEN, FILE_CHUNK_LEN / 2]);
         connection.close().unwrap();
         responder.join().unwrap().unwrap();
     }
@@ -614,7 +627,7 @@ mod tests {
         let (addr, _responder) = spawn_accepting_responder(|_| Ok(()));
         let (_, mut connection) = connect(addr);
 
-        let err = connection.send_file(1, &b"abc"[..], 5).unwrap_err();
+        let err = connection.send_file(1, &b"abc"[..], 5, |_| {}).unwrap_err();
         assert_eq!(
             err.to_string(),
             "file shrank while sending: read 3 of 5 bytes"

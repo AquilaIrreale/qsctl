@@ -5,10 +5,11 @@ use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{Context, bail};
+use getter_methods::Getters;
 use mime_guess::{Mime, mime};
 use prost::Message;
 use rand::Rng;
-use tracing::debug;
+use tracing::{debug, info};
 
 use crate::connection::SecureConnection;
 use crate::proto::sharing::{
@@ -70,13 +71,15 @@ fn paired_key_result() -> V1Frame {
 }
 
 /// A file offered to the peer.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Getters)]
 pub struct OutgoingFile {
+    #[getters(skip)]
     path: PathBuf,
     name: String,
     size: u64,
     mime_type: Mime,
     /// Id of the payload that will carry the file's contents.
+    #[getters(skip)]
     payload_id: i64,
 }
 
@@ -172,14 +175,22 @@ pub fn introduce(connection: &mut SecureConnection, files: &[OutgoingFile]) -> a
     }
 }
 
-/// Sends the contents of `files`, which the peer accepted in [`introduce`].
-pub fn send_files(connection: &mut SecureConnection, files: &[OutgoingFile]) -> anyhow::Result<()> {
+/// Sends the contents of `files`, which the peer accepted in [`introduce`],
+/// calling `on_progress` with each chunk's file and length once it is sent.
+pub fn send_files(
+    connection: &mut SecureConnection,
+    files: &[OutgoingFile],
+    mut on_progress: impl FnMut(&OutgoingFile, u64),
+) -> anyhow::Result<()> {
     for file in files {
         let contents = fs::File::open(&file.path)
             .with_context(|| format!("opening {}", file.path.display()))?;
         connection
-            .send_file(file.payload_id, contents, file.size)
+            .send_file(file.payload_id, contents, file.size, |len| {
+                on_progress(file, len);
+            })
             .with_context(|| format!("sending {}", file.name))?;
+        info!("Sent {}", file.name);
     }
     Ok(())
 }
@@ -379,9 +390,11 @@ mod tests {
         });
         let (_, mut connection) = connect(addr);
 
-        let sent = send_files(&mut connection, &[file]);
+        let mut sent_bytes = 0;
+        let sent = send_files(&mut connection, &[file], |_, len| sent_bytes += len);
         fs::remove_file(&path).unwrap();
         sent.unwrap();
+        assert_eq!(sent_bytes, 5);
         responder.join().unwrap().unwrap();
     }
 

@@ -2,6 +2,7 @@ mod connection;
 mod discovery;
 mod endpoint;
 mod payload;
+mod progress;
 mod proto;
 mod sharing;
 
@@ -15,6 +16,7 @@ use clap::{ArgAction, Parser, Subcommand};
 use connection::{Connection, LocalEndpoint};
 use discovery::Peer;
 use endpoint::DeviceType;
+use indicatif::MultiProgress;
 use sharing::OutgoingFile;
 use tracing::{Level, debug, error, info};
 use tracing_subscriber::filter::Targets;
@@ -48,13 +50,17 @@ enum Command {
         /// Name shown to the receiving device [default: this machine's hostname]
         #[arg(long)]
         device_name: Option<String>,
+        /// Show a progress bar while sending
+        #[arg(short = 'P', long)]
+        progress: bool,
     },
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    init_logging(cli.verbose);
-    match run(cli.command) {
+    let bars = MultiProgress::new();
+    init_logging(cli.verbose, bars.clone());
+    match run(cli.command, &bars) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             error!("{err:#}");
@@ -63,7 +69,8 @@ fn main() -> ExitCode {
     }
 }
 
-fn init_logging(verbosity: u8) {
+/// Logs to stderr, above the progress `bars`.
+fn init_logging(verbosity: u8, bars: MultiProgress) {
     let filter = match verbosity {
         0 => Targets::new().with_default(Level::INFO),
         1 => Targets::new()
@@ -73,7 +80,7 @@ fn init_logging(verbosity: u8) {
         _ => Targets::new().with_default(Level::TRACE),
     };
     let format = tracing_subscriber::fmt::layer()
-        .with_writer(io::stderr)
+        .with_writer(progress::LogWriter::new(bars))
         .without_time()
         // Name the module once dependencies log too, to tell them apart.
         .with_target(verbosity >= 2)
@@ -84,14 +91,15 @@ fn init_logging(verbosity: u8) {
         .init();
 }
 
-fn run(command: Command) -> anyhow::Result<()> {
+fn run(command: Command, bars: &MultiProgress) -> anyhow::Result<()> {
     match command {
         Command::ListPeers => list_peers(),
         Command::Send {
             endpoint_id,
             files,
             device_name,
-        } => send(&endpoint_id, &files, device_name),
+            progress,
+        } => send(&endpoint_id, &files, device_name, progress.then_some(bars)),
     }
 }
 
@@ -111,7 +119,13 @@ fn list_peers() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn send(endpoint_id: &str, paths: &[PathBuf], device_name: Option<String>) -> anyhow::Result<()> {
+/// Sends the files at `paths`, showing progress among `bars` if given.
+fn send(
+    endpoint_id: &str,
+    paths: &[PathBuf],
+    device_name: Option<String>,
+    bars: Option<&MultiProgress>,
+) -> anyhow::Result<()> {
     let files = paths
         .iter()
         .map(OutgoingFile::from_path)
@@ -139,7 +153,18 @@ fn send(endpoint_id: &str, paths: &[PathBuf], device_name: Option<String>) -> an
     sharing::introduce(&mut connection, &files)?;
 
     info!("Sending {} file(s)...", files.len());
-    sharing::send_files(&mut connection, &files)?;
+    let bar =
+        bars.map(|bars| progress::transfer_bar(bars, files.iter().map(OutgoingFile::size).sum()));
+    let sent = sharing::send_files(&mut connection, &files, |file, len| {
+        if let Some(bar) = &bar {
+            bar.set_message(file.name().to_owned());
+            bar.inc(len);
+        }
+    });
+    if let Some(bar) = bar {
+        bar.finish_and_clear();
+    }
+    sent?;
     connection.close()?;
     info!("Done");
     Ok(())
