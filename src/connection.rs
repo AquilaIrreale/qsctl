@@ -13,6 +13,7 @@ use anyhow::{Context, anyhow, bail};
 use crypto_provider_rustcrypto::RustCrypto;
 use prost::Message;
 use rand::Rng;
+use rand::distributions::Alphanumeric;
 use ukey2_connections::{
     D2DConnectionContextV1, D2DHandshakeContext, HandleMessageError, HandshakeImplementation,
     InitiatorD2DHandshakeContext, NextProtocol,
@@ -40,10 +41,11 @@ pub struct LocalEndpoint {
 impl LocalEndpoint {
     /// Creates an endpoint with a random id.
     pub fn new(name: impl Into<String>, device_type: DeviceType) -> Self {
-        const ID_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-        let mut rng = rand::thread_rng();
-        let id = (0..4)
-            .map(|_| char::from(ID_CHARS[rng.gen_range(0..ID_CHARS.len())]))
+        let id = rand::thread_rng()
+            .sample_iter(Alphanumeric)
+            .filter(|b| !b.is_ascii_lowercase())
+            .take(4)
+            .map(char::from)
             .collect();
         Self {
             id,
