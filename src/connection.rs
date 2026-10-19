@@ -6,8 +6,9 @@
 //! sides then exchange plaintext connection responses, and every later frame is
 //! encrypted with the D2D keys the handshake derived.
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
 use crypto_provider_rustcrypto::RustCrypto;
@@ -21,15 +22,21 @@ use ukey2_connections::{
 };
 
 use crate::endpoint::{DeviceType, encode_endpoint_info};
-use crate::payload::{Reassembler, bytes_payload};
+use crate::payload::{Reassembler, bytes_payload, file_chunk, file_end};
 use crate::proto::connections::{
-    ConnectionRequestFrame, ConnectionResponseFrame, KeepAliveFrame, OfflineFrame, OsInfo, V1Frame,
-    connection_request_frame::Medium, connection_response_frame::ResponseStatus, offline_frame,
-    os_info::OsType, v1_frame,
+    ConnectionRequestFrame, ConnectionResponseFrame, DisconnectionFrame, KeepAliveFrame,
+    OfflineFrame, OsInfo, V1Frame, connection_request_frame::Medium,
+    connection_response_frame::ResponseStatus, offline_frame, os_info::OsType, v1_frame,
 };
 
 /// Largest frame accepted from a peer.
 const MAX_FRAME_LEN: usize = 5 * 1024 * 1024;
+
+/// Size of the chunks files are sent in.
+const FILE_CHUNK_LEN: u64 = 512 * 1024;
+
+/// How long [`SecureConnection::close`] waits for the peer to hang up.
+const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How this device introduces itself to peers.
 #[derive(Debug, Clone)]
@@ -210,16 +217,93 @@ impl SecureConnection {
                         return Ok(data);
                     }
                 }
-                Some(Ok(FrameType::KeepAlive)) => {
-                    let keep_alive = v1.keep_alive.unwrap_or_default();
-                    if keep_alive.ack != Some(true) {
-                        self.write_message(&keep_alive_ack(keep_alive.seq_num))?;
-                    }
-                }
+                Some(Ok(FrameType::KeepAlive)) => self.answer_keep_alive(v1.keep_alive)?,
                 Some(Ok(FrameType::Disconnection)) => bail!("peer disconnected"),
                 frame_type => debug!(?frame_type, "ignoring frame"),
             }
         }
+    }
+
+    /// Sends the first `size` bytes of `contents` as file payload `id`.
+    ///
+    /// Incoming frames are left unread meanwhile: a peer only times out a
+    /// connection it hears nothing from, and the chunks keep it hearing from us.
+    pub fn send_file(&mut self, id: i64, contents: impl Read, size: u64) -> anyhow::Result<()> {
+        let total_size = i64::try_from(size).context("file too large")?;
+        let mut contents = contents.take(size);
+        let mut offset = 0;
+        loop {
+            let mut body = Vec::new();
+            (&mut contents)
+                .take(FILE_CHUNK_LEN)
+                .read_to_end(&mut body)?;
+            if body.is_empty() {
+                break;
+            }
+            let len = i64::try_from(body.len()).expect("chunk fits in i64");
+            self.write_message(&file_chunk(id, total_size, offset, body))?;
+            offset += len;
+        }
+        if offset != total_size {
+            bail!("file shrank while sending: read {offset} of {size} bytes");
+        }
+        self.write_message(&file_end(id, total_size))
+    }
+
+    /// Waits for the peer to hang up, answering keep-alives meanwhile, then
+    /// closes the connection. If the peer stays connected for
+    /// [`DISCONNECT_TIMEOUT`], sends it a disconnection frame first.
+    pub fn close(self) -> anyhow::Result<()> {
+        self.close_within(DISCONNECT_TIMEOUT)
+    }
+
+    fn close_within(mut self, timeout: Duration) -> anyhow::Result<()> {
+        use v1_frame::FrameType;
+
+        let deadline = Instant::now() + timeout;
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            self.stream.set_read_timeout(Some(remaining))?;
+            let frame = match self.read_message::<OfflineFrame>() {
+                Ok(frame) => frame,
+                Err(err) => match err.downcast_ref::<io::Error>().map(io::Error::kind) {
+                    Some(io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset) => {
+                        return Ok(());
+                    }
+                    Some(io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => break,
+                    _ => return Err(err),
+                },
+            };
+            let v1 = frame.v1.unwrap_or_default();
+            match v1.r#type.map(FrameType::try_from) {
+                Some(Ok(FrameType::KeepAlive)) => self.answer_keep_alive(v1.keep_alive)?,
+                Some(Ok(FrameType::Disconnection)) => return Ok(()),
+                frame_type => debug!(?frame_type, "ignoring frame while closing"),
+            }
+        }
+
+        debug!("peer did not hang up, disconnecting");
+        self.write_message(&disconnection())?;
+        self.stream.shutdown(Shutdown::Both)?;
+        Ok(())
+    }
+
+    fn answer_keep_alive(&mut self, keep_alive: Option<KeepAliveFrame>) -> anyhow::Result<()> {
+        let keep_alive = keep_alive.unwrap_or_default();
+        if keep_alive.ack == Some(true) {
+            return Ok(());
+        }
+        self.write_message(&keep_alive_ack(keep_alive.seq_num))
+    }
+}
+
+fn disconnection() -> OfflineFrame {
+    OfflineFrame {
+        version: Some(offline_frame::Version::V1.into()),
+        v1: Some(V1Frame {
+            r#type: Some(v1_frame::FrameType::Disconnection.into()),
+            disconnection: Some(DisconnectionFrame::default()),
+            ..Default::default()
+        }),
     }
 }
 
@@ -285,6 +369,9 @@ pub mod testing {
     use ukey2_connections::ServerD2DHandshakeContext;
 
     use super::*;
+    use crate::proto::connections::payload_transfer_frame::{
+        payload_chunk::Flags, payload_header::PayloadType,
+    };
 
     /// What the peer saw and derived while the connection was set up.
     pub struct PeerView {
@@ -324,6 +411,28 @@ pub mod testing {
                 self.send(&frame)?;
             }
             Ok(())
+        }
+
+        /// Returns the id and contents of the next file payload, checking its
+        /// chunks arrive in order. Fails on any other frame.
+        pub fn receive_file(&mut self) -> anyhow::Result<(i64, Vec<u8>)> {
+            let mut contents = Vec::new();
+            loop {
+                let transfer = self
+                    .receive()?
+                    .v1
+                    .and_then(|v1| v1.payload_transfer)
+                    .context("expected a payload transfer")?;
+                let header = transfer.payload_header.unwrap();
+                let chunk = transfer.payload_chunk.unwrap();
+                assert_eq!(header.r#type, Some(PayloadType::File.into()));
+                assert_eq!(chunk.offset, Some(i64::try_from(contents.len())?));
+                contents.extend(chunk.body.unwrap_or_default());
+                if chunk.flags == Some(Flags::LastChunk.into()) {
+                    assert_eq!(header.total_size, Some(i64::try_from(contents.len())?));
+                    return Ok((header.id.unwrap(), contents));
+                }
+            }
         }
 
         /// Returns the next complete bytes payload, ignoring other frames.
@@ -443,19 +552,16 @@ mod tests {
         responder.join().unwrap().unwrap();
     }
 
+    fn keep_alive_request(seq_num: u32) -> OfflineFrame {
+        let mut frame = keep_alive_ack(Some(seq_num));
+        frame.v1.as_mut().unwrap().keep_alive.as_mut().unwrap().ack = None;
+        frame
+    }
+
     #[test]
     fn receive_bytes_answers_keep_alives() {
         let (addr, responder) = spawn_accepting_responder(|peer| {
-            let mut keep_alive = keep_alive_ack(Some(3));
-            keep_alive
-                .v1
-                .as_mut()
-                .unwrap()
-                .keep_alive
-                .as_mut()
-                .unwrap()
-                .ack = Some(false);
-            peer.send(&keep_alive)?;
+            peer.send(&keep_alive_request(3))?;
             for frame in bytes_payload(1, b"hello") {
                 peer.send(&frame)?;
             }
@@ -483,6 +589,59 @@ mod tests {
 
         let err = connection.receive_bytes().unwrap_err();
         assert_eq!(err.to_string(), "peer disconnected");
+    }
+
+    #[test]
+    fn file_is_sent_in_chunks() {
+        let len = usize::try_from(FILE_CHUNK_LEN).unwrap() * 5 / 2;
+        let contents: Vec<u8> = (0..=u8::MAX).cycle().take(len).collect();
+        let expected = contents.clone();
+        let (addr, responder) = spawn_accepting_responder(move |peer| {
+            assert_eq!(peer.receive_file()?, (4, expected));
+            peer.send(&disconnection())
+        });
+        let (_, mut connection) = connect(addr);
+
+        connection
+            .send_file(4, contents.as_slice(), contents.len() as u64)
+            .unwrap();
+        connection.close().unwrap();
+        responder.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn send_file_fails_if_contents_are_short() {
+        let (addr, _responder) = spawn_accepting_responder(|_| Ok(()));
+        let (_, mut connection) = connect(addr);
+
+        let err = connection.send_file(1, &b"abc"[..], 5).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "file shrank while sending: read 3 of 5 bytes"
+        );
+    }
+
+    #[test]
+    fn close_returns_when_peer_hangs_up() {
+        let (addr, responder) = spawn_accepting_responder(|_| Ok(()));
+        let (_, connection) = connect(addr);
+
+        responder.join().unwrap().unwrap();
+        connection.close_within(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn close_disconnects_a_lingering_peer() {
+        let (addr, responder) = spawn_accepting_responder(|peer| {
+            peer.send(&keep_alive_request(1))?;
+            assert_eq!(peer.receive()?, keep_alive_ack(Some(1)));
+            assert_eq!(peer.receive()?, disconnection());
+            Ok(())
+        });
+        let (_, connection) = connect(addr);
+
+        connection.close_within(Duration::from_millis(200)).unwrap();
+        responder.join().unwrap().unwrap();
     }
 
     #[test]

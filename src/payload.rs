@@ -34,6 +34,25 @@ pub fn bytes_payload(id: i64, data: &[u8]) -> [OfflineFrame; 2] {
     ]
 }
 
+/// Frame carrying the chunk of file payload `id` that starts at `offset`.
+pub fn file_chunk(id: i64, total_size: i64, offset: i64, body: Vec<u8>) -> OfflineFrame {
+    chunk_frame(file_header(id, total_size), offset, body, false)
+}
+
+/// Frame ending file payload `id`, after all its chunks.
+pub fn file_end(id: i64, total_size: i64) -> OfflineFrame {
+    chunk_frame(file_header(id, total_size), total_size, Vec::new(), true)
+}
+
+fn file_header(id: i64, total_size: i64) -> PayloadHeader {
+    PayloadHeader {
+        id: Some(id),
+        r#type: Some(PayloadType::File.into()),
+        total_size: Some(total_size),
+        ..Default::default()
+    }
+}
+
 fn chunk_frame(header: PayloadHeader, offset: i64, body: Vec<u8>, last: bool) -> OfflineFrame {
     OfflineFrame {
         version: Some(offline_frame::Version::V1.into()),

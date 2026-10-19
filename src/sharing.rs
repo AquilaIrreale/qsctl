@@ -2,7 +2,7 @@
 //! secure connection.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, bail};
 use mime_guess::{Mime, mime};
@@ -103,14 +103,6 @@ impl OutgoingFile {
         })
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn payload_id(&self) -> i64 {
-        self.payload_id
-    }
-
     fn metadata(&self) -> anyhow::Result<FileMetadata> {
         Ok(FileMetadata {
             name: Some(self.name.clone()),
@@ -178,6 +170,18 @@ pub fn introduce(connection: &mut SecureConnection, files: &[OutgoingFile]) -> a
         Some(Ok(status)) => bail!("peer answered the introduction with {status:?}"),
         Some(Err(_)) | None => bail!("peer sent no valid answer to the introduction"),
     }
+}
+
+/// Sends the contents of `files`, which the peer accepted in [`introduce`].
+pub fn send_files(connection: &mut SecureConnection, files: &[OutgoingFile]) -> anyhow::Result<()> {
+    for file in files {
+        let contents = fs::File::open(&file.path)
+            .with_context(|| format!("opening {}", file.path.display()))?;
+        connection
+            .send_file(file.payload_id, contents, file.size)
+            .with_context(|| format!("sending {}", file.name))?;
+    }
+    Ok(())
 }
 
 fn send(connection: &mut SecureConnection, frame: V1Frame) -> anyhow::Result<()> {
@@ -361,6 +365,24 @@ mod tests {
             err.to_string(),
             "peer answered the introduction with NotEnoughSpace"
         );
+    }
+
+    #[test]
+    fn files_are_sent_under_their_payload_ids() {
+        let path = std::env::temp_dir().join(format!("qsctl-test-{}.txt", rand::random::<u32>()));
+        fs::write(&path, b"hello").unwrap();
+        let file = OutgoingFile::from_path(&path).unwrap();
+        let payload_id = file.payload_id;
+        let (addr, responder) = spawn_accepting_responder(move |peer| {
+            assert_eq!(peer.receive_file()?, (payload_id, b"hello".to_vec()));
+            Ok(())
+        });
+        let (_, mut connection) = connect(addr);
+
+        let sent = send_files(&mut connection, &[file]);
+        fs::remove_file(&path).unwrap();
+        sent.unwrap();
+        responder.join().unwrap().unwrap();
     }
 
     #[test]
