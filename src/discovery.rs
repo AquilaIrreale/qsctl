@@ -13,14 +13,14 @@ use anyhow::{Context, anyhow, bail};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD_INDIFFERENT as B64;
 use getter_methods::Getters;
-use mdns_sd::{RecvTimeoutError, ResolvedService, ScopedIp, ServiceDaemon, ServiceEvent};
+use mdns_sd::{Receiver, RecvTimeoutError, ResolvedService, ScopedIp, ServiceDaemon, ServiceEvent};
 use tracing::warn;
 
 use crate::endpoint::{DeviceType, parse_endpoint_info};
 
 pub const SERVICE_TYPE: &str = "_FC9F5ED42C8A._tcp.local.";
 
-#[derive(Debug, Clone, Getters)]
+#[derive(Debug, Clone, PartialEq, Eq, Getters)]
 pub struct Peer {
     /// 4-character endpoint id taken from the mDNS instance name.
     endpoint_id: String,
@@ -28,6 +28,8 @@ pub struct Peer {
     name: Option<String>,
     #[getters(copy)]
     device_type: DeviceType,
+    /// mDNS host name, which unlike the endpoint id stays the same over time.
+    hostname: String,
     addresses: Vec<IpAddr>,
     port: u16,
 }
@@ -41,45 +43,97 @@ impl Peer {
     /// Browses the local network for `timeout` and returns every Quick Share peer
     /// that was resolved and not withdrawn in the meantime.
     pub fn discover(timeout: Duration) -> anyhow::Result<Vec<Self>> {
-        let mdns = ServiceDaemon::new()?;
-        let receiver = mdns.browse(SERVICE_TYPE)?;
-
-        let mut peers: HashMap<String, Peer> = HashMap::new();
-        let mut skipped: HashSet<String> = HashSet::new();
+        let mut scan = Scan::start()?;
         let deadline = Instant::now() + timeout;
-
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-            match receiver.recv_timeout(remaining) {
-                Ok(ServiceEvent::ServiceResolved(service)) => match Peer::try_from(&*service) {
-                    Ok(peer) => {
-                        peers.insert(service.get_fullname().to_owned(), peer);
-                    }
-                    Err(err) => {
-                        if skipped.insert(service.get_fullname().to_owned()) {
-                            warn!(
-                                service = service.get_fullname(),
-                                "skipping non-compliant Quick Share service: {err:#}"
-                            );
+            scan.update(remaining)?;
+        }
+        Ok(scan.peers())
+    }
+}
+
+/// An ongoing scan for Quick Share peers, stopped when dropped.
+pub struct Scan {
+    mdns: ServiceDaemon,
+    events: Receiver<ServiceEvent>,
+    /// Peers by mDNS service full name.
+    peers: HashMap<String, Peer>,
+    /// Non-compliant services already warned about.
+    skipped: HashSet<String>,
+}
+
+impl Scan {
+    pub fn start() -> anyhow::Result<Self> {
+        let mdns = ServiceDaemon::new()?;
+        let events = mdns.browse(SERVICE_TYPE)?;
+        Ok(Self {
+            mdns,
+            events,
+            peers: HashMap::new(),
+            skipped: HashSet::new(),
+        })
+    }
+
+    /// Waits up to `timeout` for the set of peers to change, returning whether
+    /// it did. News that arrived together with the change is applied too.
+    pub fn update(&mut self, timeout: Duration) -> anyhow::Result<bool> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                Ok(event) => {
+                    if self.apply(event) {
+                        while let Ok(event) = self.events.try_recv() {
+                            self.apply(event);
                         }
+                        return Ok(true);
                     }
-                },
-                Ok(ServiceEvent::ServiceRemoved(_, fullname)) => {
-                    peers.remove(&fullname);
                 }
-                Ok(_) => {}
-                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Timeout) => return Ok(false),
                 Err(RecvTimeoutError::Disconnected) => {
                     bail!("mDNS daemon stopped during discovery")
                 }
             }
         }
+    }
 
-        let _ = mdns.stop_browse(SERVICE_TYPE);
-        let _ = mdns.shutdown();
-
-        let mut peers: Vec<Peer> = peers.into_values().collect();
+    /// The peers currently visible, ordered by endpoint id.
+    pub fn peers(&self) -> Vec<Peer> {
+        let mut peers: Vec<Peer> = self.peers.values().cloned().collect();
         peers.sort_by(|a, b| a.endpoint_id.cmp(&b.endpoint_id));
-        Ok(peers)
+        peers
+    }
+
+    /// Applies one browsing event, returning whether the set of peers changed.
+    fn apply(&mut self, event: ServiceEvent) -> bool {
+        match event {
+            ServiceEvent::ServiceResolved(service) => match Peer::try_from(&*service) {
+                Ok(peer) => {
+                    let previous = self.peers.insert(service.get_fullname().to_owned(), peer);
+                    previous.as_ref() != self.peers.get(service.get_fullname())
+                }
+                Err(err) => {
+                    if self.skipped.insert(service.get_fullname().to_owned()) {
+                        warn!(
+                            service = service.get_fullname(),
+                            "skipping non-compliant Quick Share service: {err:#}"
+                        );
+                    }
+                    false
+                }
+            },
+            ServiceEvent::ServiceRemoved(_, fullname) => self.peers.remove(&fullname).is_some(),
+            _ => false,
+        }
+    }
+}
+
+impl Drop for Scan {
+    fn drop(&mut self) {
+        let _ = self.mdns.stop_browse(SERVICE_TYPE);
+        let _ = self.mdns.shutdown();
     }
 }
 
@@ -113,6 +167,7 @@ impl TryFrom<&ResolvedService> for Peer {
             endpoint_id,
             name,
             device_type,
+            hostname: service.get_hostname().to_owned(),
             addresses,
             port: service.get_port(),
         })
