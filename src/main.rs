@@ -46,7 +46,7 @@ enum Command {
     Send {
         /// Endpoint ID of the receiving peer, as shown by `list-peers`
         /// [default: choose interactively]
-        #[arg(long, value_name = "ENDPOINT_ID")]
+        #[arg(short, long, value_name = "ENDPOINT_ID")]
         to: Option<String>,
         /// Files to send
         #[arg(required = true)]
