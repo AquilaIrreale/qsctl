@@ -276,8 +276,9 @@ fn read_frame(reader: &mut impl Read) -> anyhow::Result<Vec<u8>> {
     Ok(frame)
 }
 
+/// A scripted receiving side to test the client against, over localhost.
 #[cfg(test)]
-mod tests {
+pub mod testing {
     use std::net::TcpListener;
     use std::thread::{self, JoinHandle};
 
@@ -286,27 +287,27 @@ mod tests {
     use super::*;
 
     /// What the peer saw and derived while the connection was set up.
-    struct PeerView {
-        request: OfflineFrame,
-        auth_string: [u8; 32],
-        response: OfflineFrame,
+    pub struct PeerView {
+        pub request: OfflineFrame,
+        pub auth_string: [u8; 32],
+        pub response: OfflineFrame,
     }
 
     /// The receiving side's end of a secured test connection.
-    struct Peer {
+    pub struct Peer {
         stream: TcpStream,
         context: D2DConnectionContextV1,
     }
 
     impl Peer {
-        fn send(&mut self, frame: &OfflineFrame) -> anyhow::Result<()> {
+        pub fn send(&mut self, frame: &OfflineFrame) -> anyhow::Result<()> {
             let message = self
                 .context
                 .encode_message_to_peer::<RustCrypto>(&frame.encode_to_vec(), None::<&[u8]>);
             write_frame(&mut self.stream, &message)
         }
 
-        fn receive(&mut self) -> anyhow::Result<OfflineFrame> {
+        pub fn receive(&mut self) -> anyhow::Result<OfflineFrame> {
             let message = self
                 .context
                 .decode_message_from_peer::<RustCrypto>(
@@ -316,11 +317,34 @@ mod tests {
                 .map_err(|err| anyhow!("{err}"))?;
             Ok(OfflineFrame::decode(message.as_slice())?)
         }
+
+        /// Sends `data` as a bytes payload.
+        pub fn send_bytes(&mut self, data: &[u8]) -> anyhow::Result<()> {
+            for frame in bytes_payload(1, data) {
+                self.send(&frame)?;
+            }
+            Ok(())
+        }
+
+        /// Returns the next complete bytes payload, ignoring other frames.
+        pub fn receive_bytes(&mut self) -> anyhow::Result<Vec<u8>> {
+            let mut reassembler = Reassembler::default();
+            loop {
+                let transfer = self.receive()?.v1.and_then(|v1| v1.payload_transfer);
+                if let Some(data) = transfer
+                    .map(|t| reassembler.accept(t))
+                    .transpose()?
+                    .flatten()
+                {
+                    return Ok(data);
+                }
+            }
+        }
     }
 
     /// Plays the receiving side: answers the handshake with `response`, then
     /// runs `script` over the secured connection.
-    fn spawn_responder(
+    pub fn spawn_responder(
         response: OfflineFrame,
         script: impl FnOnce(&mut Peer) -> anyhow::Result<()> + Send + 'static,
     ) -> (SocketAddr, JoinHandle<anyhow::Result<PeerView>>) {
@@ -360,15 +384,28 @@ mod tests {
         (addr, responder)
     }
 
-    fn connect(addr: SocketAddr) -> (LocalEndpoint, SecureConnection) {
+    /// Like [`spawn_responder`], accepting the connection.
+    pub fn spawn_accepting_responder(
+        script: impl FnOnce(&mut Peer) -> anyhow::Result<()> + Send + 'static,
+    ) -> (SocketAddr, JoinHandle<anyhow::Result<PeerView>>) {
+        spawn_responder(connection_response(), script)
+    }
+
+    pub fn connect(addr: SocketAddr) -> (LocalEndpoint, SecureConnection) {
         let local = LocalEndpoint::new("qsctl", DeviceType::Laptop);
         let connection = Connection::open(addr, &local).unwrap().secure().unwrap();
         (local, connection)
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::{PeerView, connect, spawn_accepting_responder, spawn_responder};
+    use super::*;
 
     #[test]
     fn secure_connection_with_responder() {
-        let (addr, responder) = spawn_responder(connection_response(), |peer| {
+        let (addr, responder) = spawn_accepting_responder(|peer| {
             let frame = peer.receive()?;
             peer.send(&frame)
         });
@@ -392,7 +429,7 @@ mod tests {
 
     #[test]
     fn bytes_round_trip() {
-        let (addr, responder) = spawn_responder(connection_response(), |peer| {
+        let (addr, responder) = spawn_accepting_responder(|peer| {
             for _ in 0..2 {
                 let frame = peer.receive()?;
                 peer.send(&frame)?;
@@ -408,7 +445,7 @@ mod tests {
 
     #[test]
     fn receive_bytes_answers_keep_alives() {
-        let (addr, responder) = spawn_responder(connection_response(), |peer| {
+        let (addr, responder) = spawn_accepting_responder(|peer| {
             let mut keep_alive = keep_alive_ack(Some(3));
             keep_alive
                 .v1
@@ -433,7 +470,7 @@ mod tests {
 
     #[test]
     fn receive_bytes_fails_on_disconnection() {
-        let (addr, _responder) = spawn_responder(connection_response(), |peer| {
+        let (addr, _responder) = spawn_accepting_responder(|peer| {
             peer.send(&OfflineFrame {
                 version: Some(offline_frame::Version::V1.into()),
                 v1: Some(V1Frame {

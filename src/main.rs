@@ -5,6 +5,8 @@ mod endpoint;
 #[allow(dead_code, reason = "not used until the send command lands")]
 mod payload;
 mod proto;
+#[allow(dead_code, reason = "not used until the send command lands")]
+mod sharing;
 
 use std::time::Duration;
 
