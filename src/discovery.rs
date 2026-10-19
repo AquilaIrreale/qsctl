@@ -16,6 +16,7 @@ use bitfield_struct::{bitenum, bitfield};
 use derive_more::Display;
 use getter_methods::Getters;
 use mdns_sd::{RecvTimeoutError, ResolvedService, ScopedIp, ServiceDaemon, ServiceEvent};
+use tracing::warn;
 
 pub const SERVICE_TYPE: &str = "_FC9F5ED42C8A._tcp.local.";
 
@@ -67,9 +68,9 @@ impl Peer {
                     }
                     Err(err) => {
                         if skipped.insert(service.get_fullname().to_owned()) {
-                            eprintln!(
-                                "warning: skipping non-compliant Quick Share service {}: {err:#}",
-                                service.get_fullname()
+                            warn!(
+                                service = service.get_fullname(),
+                                "skipping non-compliant Quick Share service: {err:#}"
                             );
                         }
                     }

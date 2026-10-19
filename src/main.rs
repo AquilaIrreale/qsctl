@@ -5,6 +5,7 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use discovery::Peer;
+use tracing::info;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -20,13 +21,17 @@ enum Command {
 }
 
 fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .init();
+
     match Cli::parse().command {
         Command::ListPeers => list_peers(),
     }
 }
 
 fn list_peers() -> anyhow::Result<()> {
-    eprintln!("Scanning for Quick Share devices...");
+    info!("Scanning for Quick Share devices...");
     let peers = Peer::discover(Duration::from_secs(5)).context("discovery failed")?;
     for peer in peers {
         println!(
