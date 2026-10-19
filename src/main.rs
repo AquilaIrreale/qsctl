@@ -20,7 +20,7 @@ use discovery::Peer;
 use endpoint::DeviceType;
 use ratatui::crossterm::style::Stylize;
 use sharing::{OutgoingFile, Session};
-use tracing::{Level, debug, error, info};
+use tracing::{Level, error, info};
 use tracing_subscriber::filter::Targets;
 use tracing_subscriber::prelude::*;
 
@@ -117,12 +117,11 @@ fn list_peers() -> anyhow::Result<()> {
     };
     for peer in peers {
         println!(
-            "{} {} {} {:?}:{}",
+            "{} {} {} {:?}",
             peer.endpoint_id(),
             peer.device_type(),
             peer.name().unwrap_or(&hidden),
-            peer.addresses(),
-            peer.port()
+            peer.addresses()
         );
     }
     Ok(())
@@ -153,7 +152,8 @@ fn send(
     };
 
     let local = LocalEndpoint::new(device_name, DeviceType::Laptop);
-    let connection = connect(&peer, &local)?
+    let connection = Connection::open(peer.addresses(), &local)
+        .with_context(|| format!("connecting to {}", peer.endpoint_id()))?
         .secure()
         .context("securing connection")?;
     let mut session = Session::start(connection)?;
@@ -189,19 +189,4 @@ fn find_peer(endpoint_id: &str) -> anyhow::Result<Peer> {
         .into_iter()
         .find(|peer| peer.endpoint_id() == endpoint_id)
         .with_context(|| format!("no Quick Share device with ID {endpoint_id} found"))
-}
-
-/// Connects to the first of the peer's addresses that accepts.
-fn connect(peer: &Peer, local: &LocalEndpoint) -> anyhow::Result<Connection> {
-    for &ip in peer.addresses() {
-        let addr = (ip, peer.port()).into();
-        match Connection::open(addr, local) {
-            Ok(connection) => return Ok(connection),
-            Err(err) => debug!(%addr, "connection failed: {err:#}"),
-        }
-    }
-    bail!(
-        "could not connect to {} at any of its addresses",
-        peer.endpoint_id()
-    )
 }

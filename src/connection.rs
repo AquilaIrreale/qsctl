@@ -9,7 +9,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
@@ -90,9 +90,10 @@ pub struct Connection {
 }
 
 impl Connection {
-    /// Connects to a peer and sends a connection request introducing `local`.
-    pub fn open(addr: SocketAddr, local: &LocalEndpoint) -> anyhow::Result<Self> {
-        let stream = TcpStream::connect(addr).with_context(|| format!("connecting to {addr}"))?;
+    /// Connects to the first of `addrs` that accepts, and sends a connection
+    /// request introducing `local`.
+    pub fn open(addrs: impl ToSocketAddrs, local: &LocalEndpoint) -> anyhow::Result<Self> {
+        let stream = TcpStream::connect(addrs)?;
         let mut connection = Self { stream };
         connection
             .write_message(&local.connection_request())
@@ -450,7 +451,7 @@ fn read_frame(reader: &mut impl Read) -> anyhow::Result<Vec<u8>> {
 /// A scripted receiving side to test the client against, over localhost.
 #[cfg(test)]
 pub mod testing {
-    use std::net::TcpListener;
+    use std::net::{SocketAddr, TcpListener};
     use std::thread::{self, JoinHandle};
 
     use ukey2_connections::ServerD2DHandshakeContext;

@@ -133,7 +133,11 @@ fn draw(frame: &mut Frame, peers: &[Peer], selection: &mut TableState) {
 /// The columns shown for a peer; addresses are listed in the order they are
 /// tried.
 fn describe(peer: &Peer) -> [Line<'_>; 4] {
-    let addresses: Vec<String> = peer.addresses().iter().map(ToString::to_string).collect();
+    let addresses: Vec<String> = peer
+        .addresses()
+        .iter()
+        .map(|addr| addr.ip().to_string())
+        .collect();
     [
         peer.endpoint_id().into(),
         peer.device_type().to_string().into(),

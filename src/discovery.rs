@@ -6,7 +6,7 @@
 //! (device type and name) respectively.
 
 use std::collections::{HashMap, HashSet};
-use std::net::IpAddr;
+use std::net::{SocketAddr, SocketAddrV6};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
@@ -30,8 +30,9 @@ pub struct Peer {
     device_type: DeviceType,
     /// mDNS host name, which unlike the endpoint id stays the same over time.
     hostname: String,
-    addresses: Vec<IpAddr>,
-    port: u16,
+    /// Addresses to connect to, IPv4 first. Link-local IPv6 addresses carry the
+    /// interface they were found on, without which they can't be reached.
+    addresses: Vec<SocketAddr>,
 }
 
 impl Peer {
@@ -156,10 +157,11 @@ impl TryFrom<&ResolvedService> for Peer {
             .and_then(|info| parse_endpoint_info(&info))
             .unwrap_or((DeviceType::Unknown, None));
 
-        let mut addresses: Vec<IpAddr> = service
+        let port = service.get_port();
+        let mut addresses: Vec<SocketAddr> = service
             .get_addresses()
             .iter()
-            .map(ScopedIp::to_ip_addr)
+            .map(|ip| socket_addr(ip, port))
             .collect();
         addresses.sort();
 
@@ -169,8 +171,17 @@ impl TryFrom<&ResolvedService> for Peer {
             device_type,
             hostname: service.get_hostname().to_owned(),
             addresses,
-            port: service.get_port(),
         })
+    }
+}
+
+/// Joins `ip` and `port`, keeping the interface of a link-local IPv6 address.
+fn socket_addr(ip: &ScopedIp, port: u16) -> SocketAddr {
+    match ip {
+        ScopedIp::V6(v6) if v6.addr().is_unicast_link_local() => {
+            SocketAddrV6::new(*v6.addr(), port, 0, v6.scope_id().index).into()
+        }
+        ip => (ip.to_ip_addr(), port).into(),
     }
 }
 
