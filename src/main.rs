@@ -1,4 +1,5 @@
 mod discovery;
+mod proto;
 
 use std::time::Duration;
 
