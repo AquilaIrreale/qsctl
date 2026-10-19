@@ -1,6 +1,6 @@
 //! Protocol buffer types generated from `third_party/nearby` by `build.rs`.
 
-#[allow(dead_code, clippy::all, clippy::pedantic)]
+#[allow(dead_code, clippy::all, clippy::pedantic, rustdoc::all)]
 mod generated {
     include!(concat!(env!("OUT_DIR"), "/protos.rs"));
 }
