@@ -24,7 +24,7 @@ use tracing::{Level, error, info};
 use tracing_subscriber::filter::Targets;
 use tracing_subscriber::prelude::*;
 
-/// How long to scan for peers.
+/// How long to scan for peers, or at most for the one asked for.
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Parser)]
@@ -184,9 +184,7 @@ fn send(
 
 fn find_peer(endpoint_id: &str) -> anyhow::Result<Peer> {
     info!("Scanning for Quick Share devices...");
-    Peer::discover(DISCOVERY_TIMEOUT)
+    Peer::find(endpoint_id, DISCOVERY_TIMEOUT)
         .context("discovery failed")?
-        .into_iter()
-        .find(|peer| peer.endpoint_id() == endpoint_id)
         .with_context(|| format!("no Quick Share device with ID {endpoint_id} found"))
 }

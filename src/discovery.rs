@@ -51,6 +51,26 @@ impl Peer {
         }
         Ok(scan.peers())
     }
+
+    /// Browses the local network until the peer with `endpoint_id` shows up,
+    /// for at most `timeout`.
+    pub fn find(endpoint_id: &str, timeout: Duration) -> anyhow::Result<Option<Self>> {
+        let mut scan = Scan::start()?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let peer = scan
+                .peers()
+                .into_iter()
+                .find(|peer| peer.endpoint_id == endpoint_id);
+            if peer.is_some() {
+                return Ok(peer);
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Ok(None);
+            };
+            scan.update(remaining)?;
+        }
+    }
 }
 
 /// An ongoing scan for Quick Share peers, stopped when dropped.
