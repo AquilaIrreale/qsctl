@@ -12,25 +12,13 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, anyhow, bail};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD_INDIFFERENT as B64;
-use bitfield_struct::{bitenum, bitfield};
-use derive_more::Display;
 use getter_methods::Getters;
 use mdns_sd::{RecvTimeoutError, ResolvedService, ScopedIp, ServiceDaemon, ServiceEvent};
 use tracing::warn;
 
-pub const SERVICE_TYPE: &str = "_FC9F5ED42C8A._tcp.local.";
+use crate::endpoint::{DeviceType, parse_endpoint_info};
 
-#[bitenum]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Display)]
-#[display(rename_all = "lowercase")]
-#[repr(u8)]
-pub enum DeviceType {
-    #[fallback]
-    Unknown = 0,
-    Phone = 1,
-    Tablet = 2,
-    Laptop = 3,
-}
+pub const SERVICE_TYPE: &str = "_FC9F5ED42C8A._tcp.local.";
 
 #[derive(Debug, Clone, Getters)]
 pub struct Peer {
@@ -151,31 +139,6 @@ fn parse_instance_name(instance: &str) -> anyhow::Result<String> {
     }
 }
 
-/// First byte of the endpoint info.
-#[bitfield(u8, order = Msb)]
-struct EndpointInfoHeader {
-    #[bits(3)]
-    version: u8,
-    hidden: bool,
-    #[bits(3)]
-    device_type: DeviceType,
-    #[bits(1)]
-    __: u8,
-}
-
-/// Decodes the endpoint info: an [`EndpointInfoHeader`], 16 bytes of
-/// salt/metadata key, then an optional length-prefixed UTF-8 device name.
-fn parse_endpoint_info(info: &[u8]) -> Option<(DeviceType, Option<String>)> {
-    let device_type = EndpointInfoHeader::from_bits(*info.first()?).device_type();
-
-    let name = info.get(17).and_then(|&len| {
-        let raw = info.get(18..18 + len as usize)?;
-        String::from_utf8(raw.to_vec()).ok()
-    });
-
-    Some((device_type, name))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,24 +169,5 @@ mod tests {
         raw.extend_from_slice(&[0xFC, 0x9F, 0x5E, 0, 0]);
         let err = parse_instance_name(&B64.encode(&raw)).unwrap_err();
         assert_eq!(err.to_string(), "unexpected PCP 0x24");
-    }
-
-    #[test]
-    fn endpoint_info_with_name() {
-        let mut info = vec![3 << 1];
-        info.extend_from_slice(&[0xAA; 16]);
-        info.push(5);
-        info.extend_from_slice(b"Pixel");
-        assert_eq!(
-            parse_endpoint_info(&info),
-            Some((DeviceType::Laptop, Some("Pixel".to_owned())))
-        );
-    }
-
-    #[test]
-    fn endpoint_info_hidden() {
-        let mut info = vec![1 << 1 | 0x10];
-        info.extend_from_slice(&[0xAA; 16]);
-        assert_eq!(parse_endpoint_info(&info), Some((DeviceType::Phone, None)));
     }
 }

@@ -659,6 +659,7 @@ dependencies = [
  "prost",
  "prost-build",
  "prost-types",
+ "rand",
  "tracing",
  "tracing-subscriber",
  "ukey2_connections",
