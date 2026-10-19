@@ -1146,6 +1146,7 @@ dependencies = [
  "prost-build",
  "prost-types",
  "rand",
+ "thiserror 2.0.21",
  "tracing",
  "tracing-subscriber",
  "ukey2_connections",

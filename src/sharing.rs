@@ -11,7 +11,7 @@ use prost::Message;
 use rand::Rng;
 use tracing::{debug, info};
 
-use crate::connection::SecureConnection;
+use crate::connection::{FileTransfer, SecureConnection};
 use crate::proto::sharing::{
     FileMetadata, Frame, IntroductionFrame, PairedKeyEncryptionFrame, PairedKeyResultFrame,
     V1Frame, connection_response_frame, file_metadata, frame, paired_key_result_frame,
@@ -185,11 +185,20 @@ pub fn send_files(
     for file in files {
         let contents = fs::File::open(&file.path)
             .with_context(|| format!("opening {}", file.path.display()))?;
-        connection
+        let transfer = connection
             .send_file(file.payload_id, contents, file.size, |len| {
                 on_progress(file, len);
             })
             .with_context(|| format!("sending {}", file.name))?;
+        if transfer == FileTransfer::Interrupted {
+            let frame =
+                receive_frame(connection).with_context(|| format!("sending {}", file.name))?;
+            bail!(
+                "peer sent {} while receiving {}",
+                describe_frame_type(frame.r#type),
+                file.name
+            );
+        }
         info!("Sent {}", file.name);
     }
     Ok(())
@@ -205,17 +214,24 @@ fn send(connection: &mut SecureConnection, frame: V1Frame) -> anyhow::Result<()>
 
 /// Receives the next sharing frame, failing unless it is of type `expected`.
 fn receive(connection: &mut SecureConnection, expected: FrameType) -> anyhow::Result<V1Frame> {
-    let bytes = connection
-        .receive_bytes()
-        .with_context(|| format!("receiving {expected:?}"))?;
-    let frame = Frame::decode(bytes.as_slice())?
-        .v1
-        .context("sharing frame without v1 content")?;
+    let frame = receive_frame(connection).with_context(|| format!("receiving {expected:?}"))?;
     if frame.r#type != Some(expected.into()) {
         bail!(
             "expected {expected:?}, peer sent {}",
             describe_frame_type(frame.r#type)
         );
+    }
+    Ok(frame)
+}
+
+/// Receives the next sharing frame, failing if the peer cancelled.
+fn receive_frame(connection: &mut SecureConnection) -> anyhow::Result<V1Frame> {
+    let bytes = connection.receive_bytes()?;
+    let frame = Frame::decode(bytes.as_slice())?
+        .v1
+        .context("sharing frame without v1 content")?;
+    if frame.r#type == Some(FrameType::Cancel.into()) {
+        bail!("peer cancelled the transfer");
     }
     Ok(frame)
 }
@@ -396,6 +412,34 @@ mod tests {
         sent.unwrap();
         assert_eq!(sent_bytes, 5);
         responder.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn cancellation_stops_sending() {
+        let path = std::env::temp_dir().join(format!("qsctl-test-{}.bin", rand::random::<u32>()));
+        fs::write(&path, vec![0; 16 * 1024 * 1024]).unwrap();
+        let file = OutgoingFile::from_path(&path).unwrap();
+        let (addr, _responder) = spawn_accepting_responder(|peer| {
+            peer.receive()?;
+            peer_send(
+                peer,
+                V1Frame {
+                    r#type: Some(FrameType::Cancel.into()),
+                    ..Default::default()
+                },
+            )?;
+            while peer.receive().is_ok() {}
+            Ok(())
+        });
+        let (_, mut connection) = connect(addr);
+
+        let sent = send_files(&mut connection, std::slice::from_ref(&file), |_, _| {});
+        fs::remove_file(&path).unwrap();
+        let err = sent.unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            format!("sending {}: peer cancelled the transfer", file.name)
+        );
     }
 
     #[test]

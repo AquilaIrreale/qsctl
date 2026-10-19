@@ -31,6 +31,7 @@ crypto_provider_rustcrypto = { git = "https://beto-core.googlesource.com/beto-co
 mime_guess = "2"
 gethostname = "1"
 indicatif = "0.18"
+thiserror = "2"
 
 [build-dependencies]
 prost-build = "0.14"

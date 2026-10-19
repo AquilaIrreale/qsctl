@@ -6,6 +6,7 @@
 //! sides then exchange plaintext connection responses, and every later frame is
 //! encrypted with the D2D keys the handshake derived.
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
@@ -157,6 +158,7 @@ impl Connection {
             context,
             auth_string,
             reassembler: Reassembler::default(),
+            pending: VecDeque::new(),
         })
     }
 }
@@ -167,6 +169,24 @@ pub struct SecureConnection {
     context: D2DConnectionContextV1,
     auth_string: [u8; 32],
     reassembler: Reassembler,
+    /// Bytes payloads received while sending a file, not yet returned by
+    /// [`receive_bytes`](Self::receive_bytes).
+    pending: VecDeque<Vec<u8>>,
+}
+
+/// The peer closed the connection, by a disconnection frame or by dropping it.
+#[derive(Debug, thiserror::Error)]
+#[error("peer closed the connection")]
+pub struct PeerClosed;
+
+/// Whether [`SecureConnection::send_file`] sent the whole file.
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub enum FileTransfer {
+    Complete,
+    /// The peer sent a bytes payload meanwhile, which
+    /// [`SecureConnection::receive_bytes`] returns next.
+    Interrupted,
 }
 
 impl SecureConnection {
@@ -180,11 +200,11 @@ impl SecureConnection {
         let frame = self
             .context
             .encode_message_to_peer::<RustCrypto>(&message.encode_to_vec(), None::<&[u8]>);
-        write_frame(&mut self.stream, &frame)
+        write_frame(&mut self.stream, &frame).map_err(peer_closed)
     }
 
     pub fn read_message<M: Message + Default>(&mut self) -> anyhow::Result<M> {
-        let frame = read_frame(&mut self.stream)?;
+        let frame = read_frame(&mut self.stream).map_err(peer_closed)?;
         let message = self
             .context
             .decode_message_from_peer::<RustCrypto>(&frame, None::<&[u8]>)
@@ -201,25 +221,15 @@ impl SecureConnection {
     }
 
     /// Returns the next complete bytes payload from the peer, answering
-    /// keep-alives on the way. Fails if the peer disconnects.
+    /// keep-alives on the way. Fails with [`PeerClosed`] if the peer hangs up.
     pub fn receive_bytes(&mut self) -> anyhow::Result<Vec<u8>> {
-        use v1_frame::FrameType;
-
+        if let Some(data) = self.pending.pop_front() {
+            return Ok(data);
+        }
         loop {
-            let frame: OfflineFrame = self.read_message()?;
-            let v1 = frame.v1.context("frame without v1 content")?;
-            match v1.r#type.map(FrameType::try_from) {
-                Some(Ok(FrameType::PayloadTransfer)) => {
-                    let transfer = v1
-                        .payload_transfer
-                        .context("payload transfer frame without payload")?;
-                    if let Some(data) = self.reassembler.accept(transfer)? {
-                        return Ok(data);
-                    }
-                }
-                Some(Ok(FrameType::KeepAlive)) => self.answer_keep_alive(v1.keep_alive)?,
-                Some(Ok(FrameType::Disconnection)) => bail!("peer disconnected"),
-                frame_type => debug!(?frame_type, "ignoring frame"),
+            let frame = self.read_message()?;
+            if let Some(data) = self.handle_frame(frame)? {
+                return Ok(data);
             }
         }
     }
@@ -227,15 +237,16 @@ impl SecureConnection {
     /// Sends the first `size` bytes of `contents` as file payload `id`, calling
     /// `on_chunk` with the length of each chunk once it is sent.
     ///
-    /// Incoming frames are left unread meanwhile: a peer only times out a
-    /// connection it hears nothing from, and the chunks keep it hearing from us.
+    /// Between chunks, frames that arrived meanwhile are handled without
+    /// waiting for more. Should one complete a bytes payload, such as a
+    /// cancellation, sending stops and [`FileTransfer::Interrupted`] is returned.
     pub fn send_file(
         &mut self,
         id: i64,
         contents: impl Read,
         size: u64,
         mut on_chunk: impl FnMut(u64),
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<FileTransfer> {
         // Sizes travel as int64, which the frame builders rely on.
         i64::try_from(size).context("file too large")?;
         let mut contents = contents.take(size);
@@ -252,11 +263,17 @@ impl SecureConnection {
             self.write_message(&file_chunk(id, size, offset, body))?;
             offset += len;
             on_chunk(len);
+
+            self.handle_arrived_frames()?;
+            if !self.pending.is_empty() {
+                return Ok(FileTransfer::Interrupted);
+            }
         }
         if offset != size {
             bail!("file shrank while sending: read {offset} of {size} bytes");
         }
-        self.write_message(&file_end(id, size))
+        self.write_message(&file_end(id, size))?;
+        Ok(FileTransfer::Complete)
     }
 
     /// Waits for the peer to hang up, answering keep-alives meanwhile, then
@@ -267,26 +284,20 @@ impl SecureConnection {
     }
 
     fn close_within(mut self, timeout: Duration) -> anyhow::Result<()> {
-        use v1_frame::FrameType;
-
         let deadline = Instant::now() + timeout;
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
             self.stream.set_read_timeout(Some(remaining))?;
-            let frame = match self.read_message::<OfflineFrame>() {
-                Ok(frame) => frame,
+            let handled = self
+                .read_message()
+                .and_then(|frame| self.handle_frame(frame));
+            match handled {
+                Ok(Some(_)) => debug!("ignoring payload while closing"),
+                Ok(None) => {}
+                Err(err) if err.is::<PeerClosed>() => return Ok(()),
                 Err(err) => match err.downcast_ref::<io::Error>().map(io::Error::kind) {
-                    Some(io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset) => {
-                        return Ok(());
-                    }
                     Some(io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => break,
                     _ => return Err(err),
                 },
-            };
-            let v1 = frame.v1.unwrap_or_default();
-            match v1.r#type.map(FrameType::try_from) {
-                Some(Ok(FrameType::KeepAlive)) => self.answer_keep_alive(v1.keep_alive)?,
-                Some(Ok(FrameType::Disconnection)) => return Ok(()),
-                frame_type => debug!(?frame_type, "ignoring frame while closing"),
             }
         }
 
@@ -296,12 +307,67 @@ impl SecureConnection {
         Ok(())
     }
 
+    /// Handles one incoming frame, returning a bytes payload it completes.
+    fn handle_frame(&mut self, frame: OfflineFrame) -> anyhow::Result<Option<Vec<u8>>> {
+        use v1_frame::FrameType;
+
+        let v1 = frame.v1.context("frame without v1 content")?;
+        match v1.r#type.map(FrameType::try_from) {
+            Some(Ok(FrameType::PayloadTransfer)) => {
+                let transfer = v1
+                    .payload_transfer
+                    .context("payload transfer frame without payload")?;
+                return self.reassembler.accept(transfer);
+            }
+            Some(Ok(FrameType::KeepAlive)) => self.answer_keep_alive(v1.keep_alive)?,
+            Some(Ok(FrameType::Disconnection)) => return Err(PeerClosed.into()),
+            frame_type => debug!(?frame_type, "ignoring frame"),
+        }
+        Ok(None)
+    }
+
+    /// Handles the frames that already arrived, queueing completed payloads.
+    fn handle_arrived_frames(&mut self) -> anyhow::Result<()> {
+        while self.has_arrived()? {
+            let frame = self.read_message()?;
+            if let Some(data) = self.handle_frame(frame)? {
+                self.pending.push_back(data);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether data from the peer is waiting to be read, or it hung up.
+    fn has_arrived(&self) -> io::Result<bool> {
+        self.stream.set_nonblocking(true)?;
+        let peeked = self.stream.peek(&mut [0]);
+        self.stream.set_nonblocking(false)?;
+        match peeked {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     fn answer_keep_alive(&mut self, keep_alive: Option<KeepAliveFrame>) -> anyhow::Result<()> {
         let keep_alive = keep_alive.unwrap_or_default();
         if keep_alive.ack == Some(true) {
             return Ok(());
         }
         self.write_message(&keep_alive_ack(keep_alive.seq_num))
+    }
+}
+
+/// Turns I/O errors meaning the peer went away into [`PeerClosed`].
+fn peer_closed(err: anyhow::Error) -> anyhow::Error {
+    match err.downcast_ref::<io::Error>().map(io::Error::kind) {
+        Some(
+            io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted,
+        ) => PeerClosed.into(),
+        _ => err,
     }
 }
 
@@ -518,7 +584,9 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::{PeerView, connect, spawn_accepting_responder, spawn_responder};
+    use std::sync::mpsc;
+
+    use super::testing::{Peer, PeerView, connect, spawn_accepting_responder, spawn_responder};
     use super::*;
 
     #[test]
@@ -597,7 +665,7 @@ mod tests {
         let (_, mut connection) = connect(addr);
 
         let err = connection.receive_bytes().unwrap_err();
-        assert_eq!(err.to_string(), "peer disconnected");
+        assert!(err.is::<PeerClosed>(), "unexpected error: {err:#}");
     }
 
     #[test]
@@ -612,19 +680,84 @@ mod tests {
         let (_, mut connection) = connect(addr);
 
         let mut chunks = Vec::new();
-        connection
+        let transfer = connection
             .send_file(4, contents.as_slice(), contents.len() as u64, |len| {
                 chunks.push(len);
             })
             .unwrap();
+        assert_eq!(transfer, FileTransfer::Complete);
         assert_eq!(chunks, [FILE_CHUNK_LEN, FILE_CHUNK_LEN, FILE_CHUNK_LEN / 2]);
         connection.close().unwrap();
         responder.join().unwrap().unwrap();
     }
 
+    /// Reads frames until the connection fails, keeping it open meanwhile.
+    fn drain(peer: &mut Peer) {
+        while peer.receive().is_ok() {}
+    }
+
+    /// Reads `data`, waiting for `gate` before reading past its first chunk.
+    struct GatedReader {
+        data: io::Cursor<Vec<u8>>,
+        gate: Option<mpsc::Receiver<()>>,
+    }
+
+    impl Read for GatedReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.data.position() >= FILE_CHUNK_LEN
+                && let Some(gate) = self.gate.take()
+            {
+                gate.recv().unwrap();
+            }
+            self.data.read(buf)
+        }
+    }
+
+    #[test]
+    fn send_file_stops_when_peer_sends_payload() {
+        let (opened, gate) = mpsc::channel();
+        let (addr, responder) = spawn_accepting_responder(move |peer| {
+            peer.receive()?;
+            peer.send_bytes(b"stop")?;
+            opened.send(())?;
+            drain(peer);
+            Ok(())
+        });
+        let (_, mut connection) = connect(addr);
+
+        let size = FILE_CHUNK_LEN * 4;
+        let contents = GatedReader {
+            data: io::Cursor::new(vec![0; usize::try_from(size).unwrap()]),
+            gate: Some(gate),
+        };
+        let mut chunks = 0;
+        let transfer = connection
+            .send_file(1, contents, size, |_| chunks += 1)
+            .unwrap();
+        assert_eq!(transfer, FileTransfer::Interrupted);
+        assert_eq!(chunks, 2);
+        assert_eq!(connection.receive_bytes().unwrap(), b"stop");
+        drop(connection);
+        responder.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn send_file_fails_when_peer_hangs_up() {
+        let (addr, _responder) = spawn_accepting_responder(|peer| peer.receive().map(drop));
+        let (_, mut connection) = connect(addr);
+
+        let size = FILE_CHUNK_LEN * 40;
+        let contents = io::repeat(0).take(size);
+        let err = connection.send_file(1, contents, size, |_| {}).unwrap_err();
+        assert!(err.is::<PeerClosed>(), "unexpected error: {err:#}");
+    }
+
     #[test]
     fn send_file_fails_if_contents_are_short() {
-        let (addr, _responder) = spawn_accepting_responder(|_| Ok(()));
+        let (addr, _responder) = spawn_accepting_responder(|peer| {
+            drain(peer);
+            Ok(())
+        });
         let (_, mut connection) = connect(addr);
 
         let err = connection.send_file(1, &b"abc"[..], 5, |_| {}).unwrap_err();
