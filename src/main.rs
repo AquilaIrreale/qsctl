@@ -11,12 +11,14 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use clap::{Parser, Subcommand};
+use clap::{ArgAction, Parser, Subcommand};
 use connection::{Connection, LocalEndpoint};
 use discovery::Peer;
 use endpoint::DeviceType;
 use sharing::OutgoingFile;
-use tracing::{debug, error, info};
+use tracing::{Level, debug, error, info};
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::prelude::*;
 
 /// How long to scan for peers.
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -24,6 +26,10 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
+    /// Log more: -v for qsctl's debug messages, -vv to include dependencies,
+    /// -vvv for everything
+    #[arg(short, long, action = ArgAction::Count, global = true)]
+    verbose: u8,
     #[command(subcommand)]
     command: Command,
 }
@@ -47,7 +53,7 @@ enum Command {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    init_logging();
+    init_logging(cli.verbose);
     match run(cli.command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -57,12 +63,24 @@ fn main() -> ExitCode {
     }
 }
 
-fn init_logging() {
-    tracing_subscriber::fmt()
+fn init_logging(verbosity: u8) {
+    let filter = match verbosity {
+        0 => Targets::new().with_default(Level::INFO),
+        1 => Targets::new()
+            .with_default(Level::INFO)
+            .with_target("qsctl", Level::DEBUG),
+        2 => Targets::new().with_default(Level::DEBUG),
+        _ => Targets::new().with_default(Level::TRACE),
+    };
+    let format = tracing_subscriber::fmt::layer()
         .with_writer(io::stderr)
         .without_time()
-        .with_target(false)
-        .with_ansi(io::stderr().is_terminal())
+        // Name the module once dependencies log too, to tell them apart.
+        .with_target(verbosity >= 2)
+        .with_ansi(io::stderr().is_terminal());
+    tracing_subscriber::registry()
+        .with(format)
+        .with(filter)
         .init();
 }
 
