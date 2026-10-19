@@ -1,15 +1,20 @@
 //! Quick Share protocol: sharing frames carried as bytes payloads over a
 //! secure connection.
 
+use std::fs;
+use std::path::{Path, PathBuf};
+
 use anyhow::{Context, bail};
+use mime_guess::{Mime, mime};
 use prost::Message;
 use rand::Rng;
 use tracing::debug;
 
 use crate::connection::SecureConnection;
 use crate::proto::sharing::{
-    Frame, PairedKeyEncryptionFrame, PairedKeyResultFrame, V1Frame, frame,
-    paired_key_result_frame::Status, v1_frame::FrameType,
+    FileMetadata, Frame, IntroductionFrame, PairedKeyEncryptionFrame, PairedKeyResultFrame,
+    V1Frame, connection_response_frame, file_metadata, frame, paired_key_result_frame,
+    v1_frame::FrameType,
 };
 
 /// Length of a real `signed_data`, an ECDSA signature in DER form.
@@ -30,7 +35,7 @@ pub fn exchange_paired_keys(connection: &mut SecureConnection) -> anyhow::Result
     let status = result
         .paired_key_result
         .and_then(|result| result.status)
-        .map(Status::try_from);
+        .map(paired_key_result_frame::Status::try_from);
     debug!(?status, "peer paired key result");
     Ok(())
 }
@@ -57,10 +62,121 @@ fn paired_key_result() -> V1Frame {
     V1Frame {
         r#type: Some(FrameType::PairedKeyResult.into()),
         paired_key_result: Some(PairedKeyResultFrame {
-            status: Some(Status::Unable.into()),
+            status: Some(paired_key_result_frame::Status::Unable.into()),
             ..Default::default()
         }),
         ..Default::default()
+    }
+}
+
+/// A file offered to the peer.
+#[derive(Debug, Clone)]
+pub struct OutgoingFile {
+    path: PathBuf,
+    name: String,
+    size: u64,
+    mime_type: Mime,
+    /// Id of the payload that will carry the file's contents.
+    payload_id: i64,
+}
+
+impl OutgoingFile {
+    /// Describes the file at `path`, guessing its MIME type from the extension.
+    pub fn from_path(path: impl Into<PathBuf>) -> anyhow::Result<Self> {
+        let path = path.into();
+        let metadata =
+            fs::metadata(&path).with_context(|| format!("reading {}", path.display()))?;
+        if !metadata.is_file() {
+            bail!("{} is not a regular file", path.display());
+        }
+        let name = path
+            .file_name()
+            .with_context(|| format!("{} has no file name", path.display()))?
+            .to_string_lossy()
+            .into_owned();
+        Ok(Self {
+            mime_type: mime_guess::from_path(&path).first_or_octet_stream(),
+            name,
+            size: metadata.len(),
+            payload_id: rand::random(),
+            path,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn payload_id(&self) -> i64 {
+        self.payload_id
+    }
+
+    fn metadata(&self) -> anyhow::Result<FileMetadata> {
+        Ok(FileMetadata {
+            name: Some(self.name.clone()),
+            r#type: Some(file_type(&self.mime_type).into()),
+            payload_id: Some(self.payload_id),
+            size: Some(i64::try_from(self.size).context("file too large")?),
+            mime_type: Some(self.mime_type.essence_str().to_owned()),
+            id: Some(rand::random()),
+            ..Default::default()
+        })
+    }
+}
+
+/// Maps a MIME type to the coarse file type receivers use for presentation.
+fn file_type(mime_type: &Mime) -> file_metadata::Type {
+    match mime_type.type_() {
+        mime::IMAGE => file_metadata::Type::Image,
+        mime::VIDEO => file_metadata::Type::Video,
+        mime::AUDIO => file_metadata::Type::Audio,
+        _ if mime_type.essence_str() == "application/vnd.android.package-archive" => {
+            file_metadata::Type::AndroidApp
+        }
+        _ => file_metadata::Type::Unknown,
+    }
+}
+
+/// The 4-digit PIN both devices show, derived from the handshake's auth string
+/// as Nearby Share's `ToFourDigitString` does.
+pub fn pin(auth_string: &[u8]) -> String {
+    const MODULO: i32 = 9973;
+    const BASE: i32 = 31;
+
+    let mut hash = 0;
+    let mut multiplier = 1;
+    for &byte in auth_string {
+        hash = (hash + i32::from(byte.cast_signed()) * multiplier) % MODULO;
+        multiplier = multiplier * BASE % MODULO;
+    }
+    format!("{:04}", hash.abs())
+}
+
+/// Offers `files` to the peer and waits for the user on the other side to
+/// accept, failing with the peer's answer otherwise.
+pub fn introduce(connection: &mut SecureConnection, files: &[OutgoingFile]) -> anyhow::Result<()> {
+    let introduction = V1Frame {
+        r#type: Some(FrameType::Introduction.into()),
+        introduction: Some(IntroductionFrame {
+            file_metadata: files
+                .iter()
+                .map(OutgoingFile::metadata)
+                .collect::<anyhow::Result<_>>()?,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    send(connection, introduction).context("sending introduction")?;
+
+    let response = receive(connection, FrameType::Response)?;
+    let status = response
+        .connection_response
+        .and_then(|response| response.status)
+        .map(connection_response_frame::Status::try_from);
+    match status {
+        Some(Ok(connection_response_frame::Status::Accept)) => Ok(()),
+        Some(Ok(status)) => bail!("peer answered the introduction with {status:?}"),
+        Some(Err(_)) | None => bail!("peer sent no valid answer to the introduction"),
     }
 }
 
@@ -104,6 +220,7 @@ fn describe_frame_type(frame_type: Option<i32>) -> String {
 mod tests {
     use super::*;
     use crate::connection::testing::{Peer, connect, spawn_accepting_responder};
+    use crate::proto::sharing::ConnectionResponseFrame;
 
     fn peer_send(peer: &mut Peer, frame: V1Frame) -> anyhow::Result<()> {
         peer.send_bytes(
@@ -128,13 +245,122 @@ mod tests {
             peer_send(peer, paired_key_encryption())?;
 
             let result = peer_receive(peer)?.paired_key_result.unwrap();
-            assert_eq!(result.status, Some(Status::Unable.into()));
+            assert_eq!(
+                result.status,
+                Some(paired_key_result_frame::Status::Unable.into())
+            );
             peer_send(peer, paired_key_result())
         });
         let (_, mut connection) = connect(addr);
 
         exchange_paired_keys(&mut connection).unwrap();
         responder.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn pin_hashes_signed_bytes_in_base_31() {
+        assert_eq!(pin(&[0; 32]), "0000");
+        assert_eq!(pin(&[1, 1]), "0032");
+        // 0xFF is -1 as a signed byte; the sign is dropped at the end.
+        assert_eq!(pin(&[0xFF]), "0001");
+        // The fourth multiplier wraps: 31³ = 29791 ≡ 9845 (mod 9973).
+        assert_eq!(pin(&[0, 0, 0, 1]), "9845");
+        // So does the hash: 2 × 9845 = 19690 ≡ 9717.
+        assert_eq!(pin(&[0, 0, 0, 2]), "9717");
+    }
+
+    #[test]
+    fn file_types_follow_mime_types() {
+        let type_of = |mime: &str| file_type(&mime.parse().unwrap());
+        assert_eq!(type_of("image/jpeg"), file_metadata::Type::Image);
+        assert_eq!(type_of("video/mp4"), file_metadata::Type::Video);
+        assert_eq!(type_of("audio/flac"), file_metadata::Type::Audio);
+        assert_eq!(
+            type_of("application/vnd.android.package-archive"),
+            file_metadata::Type::AndroidApp
+        );
+        assert_eq!(type_of("application/pdf"), file_metadata::Type::Unknown);
+    }
+
+    #[test]
+    fn outgoing_file_describes_path() {
+        let path = std::env::temp_dir().join(format!("qsctl-test-{}.jpg", rand::random::<u32>()));
+        fs::write(&path, b"not really a jpeg").unwrap();
+        let file = OutgoingFile::from_path(&path);
+        fs::remove_file(&path).unwrap();
+
+        let metadata = file.unwrap().metadata().unwrap();
+        assert_eq!(
+            metadata.name,
+            Some(path.file_name().unwrap().to_string_lossy().into_owned())
+        );
+        assert_eq!(metadata.size, Some(17));
+        assert_eq!(metadata.mime_type.as_deref(), Some("image/jpeg"));
+        assert_eq!(metadata.r#type, Some(file_metadata::Type::Image.into()));
+    }
+
+    #[test]
+    fn outgoing_file_rejects_directories() {
+        let err = OutgoingFile::from_path(std::env::temp_dir()).unwrap_err();
+        assert!(err.to_string().ends_with("is not a regular file"));
+    }
+
+    fn answer(status: connection_response_frame::Status) -> V1Frame {
+        V1Frame {
+            r#type: Some(FrameType::Response.into()),
+            connection_response: Some(ConnectionResponseFrame {
+                status: Some(status.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn test_file() -> OutgoingFile {
+        OutgoingFile {
+            path: PathBuf::from("/nonexistent/notes.txt"),
+            name: "notes.txt".to_owned(),
+            size: 5,
+            mime_type: mime::TEXT_PLAIN,
+            payload_id: 9,
+        }
+    }
+
+    #[test]
+    fn introduction_is_accepted() {
+        let (addr, responder) = spawn_accepting_responder(|peer| {
+            let introduction = peer_receive(peer)?.introduction.unwrap();
+            let [file] = introduction.file_metadata.as_slice() else {
+                panic!("expected one file, got {:?}", introduction.file_metadata);
+            };
+            assert_eq!(file.name.as_deref(), Some("notes.txt"));
+            assert_eq!(file.payload_id, Some(9));
+            assert_eq!(file.size, Some(5));
+            assert_eq!(file.mime_type.as_deref(), Some("text/plain"));
+            peer_send(peer, answer(connection_response_frame::Status::Accept))
+        });
+        let (_, mut connection) = connect(addr);
+
+        introduce(&mut connection, &[test_file()]).unwrap();
+        responder.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn introduction_reports_rejection() {
+        let (addr, _responder) = spawn_accepting_responder(|peer| {
+            peer_receive(peer)?;
+            peer_send(
+                peer,
+                answer(connection_response_frame::Status::NotEnoughSpace),
+            )
+        });
+        let (_, mut connection) = connect(addr);
+
+        let err = introduce(&mut connection, &[test_file()]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "peer answered the introduction with NotEnoughSpace"
+        );
     }
 
     #[test]
