@@ -2,19 +2,27 @@
 //!
 //! Every frame is a 4-byte big-endian length followed by that many bytes. The
 //! first frame a client sends is a plaintext [`OfflineFrame`] carrying a
-//! connection request; the UKEY2 handshake follows on the same framing.
+//! connection request; the UKEY2 handshake follows on the same framing. Both
+//! sides then exchange plaintext connection responses, and every later frame is
+//! encrypted with the D2D keys the handshake derived.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow, bail};
+use crypto_provider_rustcrypto::RustCrypto;
 use prost::Message;
 use rand::Rng;
+use ukey2_connections::{
+    D2DConnectionContextV1, D2DHandshakeContext, HandleMessageError, HandshakeImplementation,
+    InitiatorD2DHandshakeContext, NextProtocol,
+};
 
 use crate::endpoint::{DeviceType, encode_endpoint_info};
 use crate::proto::connections::{
-    ConnectionRequestFrame, OfflineFrame, V1Frame, connection_request_frame::Medium, offline_frame,
-    v1_frame,
+    ConnectionRequestFrame, ConnectionResponseFrame, OfflineFrame, OsInfo, V1Frame,
+    connection_request_frame::Medium, connection_response_frame::ResponseStatus, offline_frame,
+    os_info::OsType, v1_frame,
 };
 
 /// Largest frame accepted from a peer.
@@ -85,6 +93,108 @@ impl Connection {
     pub fn read_message<M: Message + Default>(&mut self) -> anyhow::Result<M> {
         Ok(M::decode(read_frame(&mut self.stream)?.as_slice())?)
     }
+
+    /// Runs the UKEY2 handshake as the initiator, then exchanges connection
+    /// responses: the peer's first, accepting the connection, then ours.
+    pub fn secure(mut self) -> anyhow::Result<SecureConnection> {
+        let mut handshake = InitiatorD2DHandshakeContext::<RustCrypto>::new(
+            HandshakeImplementation::PublicKeyInProtobuf,
+            vec![NextProtocol::Aes256CbcHmacSha256],
+        );
+
+        let client_init = handshake
+            .get_next_handshake_message()
+            .context("no UKEY2 client init to send")?;
+        write_frame(&mut self.stream, &client_init).context("sending UKEY2 client init")?;
+        let server_init = read_frame(&mut self.stream).context("receiving UKEY2 server init")?;
+        if let Err(err) = handshake.handle_handshake_message(&server_init) {
+            if let HandleMessageError::ErrorMessage(alert) = &err {
+                let _ = write_frame(&mut self.stream, alert);
+            }
+            bail!("UKEY2 server init rejected: {err}");
+        }
+        let client_finished = handshake
+            .get_next_handshake_message()
+            .context("no UKEY2 client finished to send")?;
+        write_frame(&mut self.stream, &client_finished).context("sending UKEY2 client finished")?;
+
+        let auth_string = handshake
+            .completed_handshake()?
+            .auth_string::<RustCrypto>()
+            .derive_array()
+            .context("deriving UKEY2 auth string")?;
+        let context = handshake.to_connection_context()?;
+
+        let response: OfflineFrame = self
+            .read_message()
+            .context("receiving connection response")?;
+        let status = response
+            .v1
+            .and_then(|v1| v1.connection_response)
+            .and_then(|response| response.response)
+            .map(ResponseStatus::try_from);
+        match status {
+            Some(Ok(ResponseStatus::Accept)) => {}
+            Some(Ok(status)) => bail!("peer answered the connection with {status:?}"),
+            Some(Err(_)) | None => bail!("peer sent no valid connection response"),
+        }
+        self.write_message(&connection_response())
+            .context("sending connection response")?;
+
+        Ok(SecureConnection {
+            stream: self.stream,
+            context,
+            auth_string,
+        })
+    }
+}
+
+/// A connection past the handshake, whose frames are encrypted.
+pub struct SecureConnection {
+    stream: TcpStream,
+    context: D2DConnectionContextV1,
+    auth_string: [u8; 32],
+}
+
+impl SecureConnection {
+    /// Secret shared by both ends of the handshake, from which the PIN shown to
+    /// users is derived.
+    pub fn auth_string(&self) -> &[u8; 32] {
+        &self.auth_string
+    }
+
+    pub fn write_message(&mut self, message: &impl Message) -> anyhow::Result<()> {
+        let frame = self
+            .context
+            .encode_message_to_peer::<RustCrypto>(&message.encode_to_vec(), None::<&[u8]>);
+        write_frame(&mut self.stream, &frame)
+    }
+
+    pub fn read_message<M: Message + Default>(&mut self) -> anyhow::Result<M> {
+        let frame = read_frame(&mut self.stream)?;
+        let message = self
+            .context
+            .decode_message_from_peer::<RustCrypto>(&frame, None::<&[u8]>)
+            .map_err(|err| anyhow!("decrypting frame: {err}"))?;
+        Ok(M::decode(message.as_slice())?)
+    }
+}
+
+fn connection_response() -> OfflineFrame {
+    OfflineFrame {
+        version: Some(offline_frame::Version::V1.into()),
+        v1: Some(V1Frame {
+            r#type: Some(v1_frame::FrameType::ConnectionResponse.into()),
+            connection_response: Some(ConnectionResponseFrame {
+                response: Some(ResponseStatus::Accept.into()),
+                os_info: Some(OsInfo {
+                    r#type: Some(OsType::Linux.into()),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    }
 }
 
 fn write_frame(writer: &mut impl Write, frame: &[u8]) -> anyhow::Result<()> {
@@ -111,7 +221,103 @@ fn read_frame(reader: &mut impl Read) -> anyhow::Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    use std::net::TcpListener;
+    use std::thread::{self, JoinHandle};
+
+    use ukey2_connections::ServerD2DHandshakeContext;
+
     use super::*;
+
+    struct Responded {
+        request: OfflineFrame,
+        auth_string: [u8; 32],
+        response: OfflineFrame,
+    }
+
+    /// Plays the receiving side: answers the handshake with `response`, then
+    /// echoes back one encrypted message.
+    fn spawn_responder(
+        response: OfflineFrame,
+    ) -> (SocketAddr, JoinHandle<anyhow::Result<Responded>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let responder = thread::spawn(move || {
+            let (mut stream, _) = listener.accept()?;
+            let request = OfflineFrame::decode(read_frame(&mut stream)?.as_slice())?;
+
+            let mut handshake = ServerD2DHandshakeContext::<RustCrypto>::new(
+                HandshakeImplementation::PublicKeyInProtobuf,
+                &[NextProtocol::Aes256CbcHmacSha256],
+            );
+            handshake.handle_handshake_message(&read_frame(&mut stream)?)?;
+            write_frame(
+                &mut stream,
+                &handshake.get_next_handshake_message().unwrap(),
+            )?;
+            handshake.handle_handshake_message(&read_frame(&mut stream)?)?;
+            let auth_string = handshake
+                .completed_handshake()?
+                .auth_string::<RustCrypto>()
+                .derive_array()
+                .unwrap();
+            let mut context = handshake.to_connection_context()?;
+
+            write_frame(&mut stream, &response.encode_to_vec())?;
+            let response = OfflineFrame::decode(read_frame(&mut stream)?.as_slice())?;
+
+            let message = context
+                .decode_message_from_peer::<RustCrypto>(&read_frame(&mut stream)?, None::<&[u8]>)
+                .map_err(|err| anyhow!("{err}"))?;
+            let echo = context.encode_message_to_peer::<RustCrypto>(&message, None::<&[u8]>);
+            write_frame(&mut stream, &echo)?;
+
+            Ok(Responded {
+                request,
+                auth_string,
+                response,
+            })
+        });
+        (addr, responder)
+    }
+
+    #[test]
+    fn secure_connection_with_responder() {
+        let (addr, responder) = spawn_responder(connection_response());
+        let local = LocalEndpoint::new("qsctl", DeviceType::Laptop);
+        let mut connection = Connection::open(addr, &local).unwrap().secure().unwrap();
+
+        let message = local.connection_request();
+        connection.write_message(&message).unwrap();
+        assert_eq!(connection.read_message::<OfflineFrame>().unwrap(), message);
+
+        let responded = responder.join().unwrap().unwrap();
+        let request = responded.request.v1.unwrap().connection_request.unwrap();
+        assert_eq!(request.endpoint_id.as_deref(), Some(local.id.as_str()));
+        assert_eq!(request.endpoint_name.as_deref(), Some("qsctl"));
+        assert_eq!(&responded.auth_string, connection.auth_string());
+        assert_eq!(responded.response, connection_response());
+    }
+
+    #[test]
+    fn secure_fails_when_peer_rejects() {
+        let mut rejection = connection_response();
+        rejection
+            .v1
+            .as_mut()
+            .unwrap()
+            .connection_response
+            .as_mut()
+            .unwrap()
+            .response = Some(ResponseStatus::Reject.into());
+        let (addr, _responder) = spawn_responder(rejection);
+        let local = LocalEndpoint::new("qsctl", DeviceType::Laptop);
+        let err = Connection::open(addr, &local)
+            .unwrap()
+            .secure()
+            .err()
+            .unwrap();
+        assert_eq!(err.to_string(), "peer answered the connection with Reject");
+    }
 
     #[test]
     fn frame_round_trip() {
