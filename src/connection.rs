@@ -14,14 +14,16 @@ use crypto_provider_rustcrypto::RustCrypto;
 use prost::Message;
 use rand::Rng;
 use rand::distributions::Alphanumeric;
+use tracing::debug;
 use ukey2_connections::{
     D2DConnectionContextV1, D2DHandshakeContext, HandleMessageError, HandshakeImplementation,
     InitiatorD2DHandshakeContext, NextProtocol,
 };
 
 use crate::endpoint::{DeviceType, encode_endpoint_info};
+use crate::payload::{Reassembler, bytes_payload};
 use crate::proto::connections::{
-    ConnectionRequestFrame, ConnectionResponseFrame, OfflineFrame, OsInfo, V1Frame,
+    ConnectionRequestFrame, ConnectionResponseFrame, KeepAliveFrame, OfflineFrame, OsInfo, V1Frame,
     connection_request_frame::Medium, connection_response_frame::ResponseStatus, offline_frame,
     os_info::OsType, v1_frame,
 };
@@ -147,6 +149,7 @@ impl Connection {
             stream: self.stream,
             context,
             auth_string,
+            reassembler: Reassembler::default(),
         })
     }
 }
@@ -156,6 +159,7 @@ pub struct SecureConnection {
     stream: TcpStream,
     context: D2DConnectionContextV1,
     auth_string: [u8; 32],
+    reassembler: Reassembler,
 }
 
 impl SecureConnection {
@@ -179,6 +183,57 @@ impl SecureConnection {
             .decode_message_from_peer::<RustCrypto>(&frame, None::<&[u8]>)
             .map_err(|err| anyhow!("decrypting frame: {err}"))?;
         Ok(M::decode(message.as_slice())?)
+    }
+
+    /// Sends `data` as a bytes payload with a random id.
+    pub fn send_bytes(&mut self, data: &[u8]) -> anyhow::Result<()> {
+        for frame in bytes_payload(rand::random(), data) {
+            self.write_message(&frame)?;
+        }
+        Ok(())
+    }
+
+    /// Returns the next complete bytes payload from the peer, answering
+    /// keep-alives on the way. Fails if the peer disconnects.
+    pub fn receive_bytes(&mut self) -> anyhow::Result<Vec<u8>> {
+        use v1_frame::FrameType;
+
+        loop {
+            let frame: OfflineFrame = self.read_message()?;
+            let v1 = frame.v1.context("frame without v1 content")?;
+            match v1.r#type.map(FrameType::try_from) {
+                Some(Ok(FrameType::PayloadTransfer)) => {
+                    let transfer = v1
+                        .payload_transfer
+                        .context("payload transfer frame without payload")?;
+                    if let Some(data) = self.reassembler.accept(transfer)? {
+                        return Ok(data);
+                    }
+                }
+                Some(Ok(FrameType::KeepAlive)) => {
+                    let keep_alive = v1.keep_alive.unwrap_or_default();
+                    if keep_alive.ack != Some(true) {
+                        self.write_message(&keep_alive_ack(keep_alive.seq_num))?;
+                    }
+                }
+                Some(Ok(FrameType::Disconnection)) => bail!("peer disconnected"),
+                frame_type => debug!(?frame_type, "ignoring frame"),
+            }
+        }
+    }
+}
+
+fn keep_alive_ack(seq_num: Option<u32>) -> OfflineFrame {
+    OfflineFrame {
+        version: Some(offline_frame::Version::V1.into()),
+        v1: Some(V1Frame {
+            r#type: Some(v1_frame::FrameType::KeepAlive.into()),
+            keep_alive: Some(KeepAliveFrame {
+                ack: Some(true),
+                seq_num,
+            }),
+            ..Default::default()
+        }),
     }
 }
 
@@ -230,17 +285,45 @@ mod tests {
 
     use super::*;
 
-    struct Responded {
+    /// What the peer saw and derived while the connection was set up.
+    struct PeerView {
         request: OfflineFrame,
         auth_string: [u8; 32],
         response: OfflineFrame,
     }
 
+    /// The receiving side's end of a secured test connection.
+    struct Peer {
+        stream: TcpStream,
+        context: D2DConnectionContextV1,
+    }
+
+    impl Peer {
+        fn send(&mut self, frame: &OfflineFrame) -> anyhow::Result<()> {
+            let message = self
+                .context
+                .encode_message_to_peer::<RustCrypto>(&frame.encode_to_vec(), None::<&[u8]>);
+            write_frame(&mut self.stream, &message)
+        }
+
+        fn receive(&mut self) -> anyhow::Result<OfflineFrame> {
+            let message = self
+                .context
+                .decode_message_from_peer::<RustCrypto>(
+                    &read_frame(&mut self.stream)?,
+                    None::<&[u8]>,
+                )
+                .map_err(|err| anyhow!("{err}"))?;
+            Ok(OfflineFrame::decode(message.as_slice())?)
+        }
+    }
+
     /// Plays the receiving side: answers the handshake with `response`, then
-    /// echoes back one encrypted message.
+    /// runs `script` over the secured connection.
     fn spawn_responder(
         response: OfflineFrame,
-    ) -> (SocketAddr, JoinHandle<anyhow::Result<Responded>>) {
+        script: impl FnOnce(&mut Peer) -> anyhow::Result<()> + Send + 'static,
+    ) -> (SocketAddr, JoinHandle<anyhow::Result<PeerView>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let responder = thread::spawn(move || {
@@ -262,18 +345,13 @@ mod tests {
                 .auth_string::<RustCrypto>()
                 .derive_array()
                 .unwrap();
-            let mut context = handshake.to_connection_context()?;
+            let context = handshake.to_connection_context()?;
 
             write_frame(&mut stream, &response.encode_to_vec())?;
             let response = OfflineFrame::decode(read_frame(&mut stream)?.as_slice())?;
 
-            let message = context
-                .decode_message_from_peer::<RustCrypto>(&read_frame(&mut stream)?, None::<&[u8]>)
-                .map_err(|err| anyhow!("{err}"))?;
-            let echo = context.encode_message_to_peer::<RustCrypto>(&message, None::<&[u8]>);
-            write_frame(&mut stream, &echo)?;
-
-            Ok(Responded {
+            script(&mut Peer { stream, context })?;
+            Ok(PeerView {
                 request,
                 auth_string,
                 response,
@@ -282,22 +360,92 @@ mod tests {
         (addr, responder)
     }
 
+    fn connect(addr: SocketAddr) -> (LocalEndpoint, SecureConnection) {
+        let local = LocalEndpoint::new("qsctl", DeviceType::Laptop);
+        let connection = Connection::open(addr, &local).unwrap().secure().unwrap();
+        (local, connection)
+    }
+
     #[test]
     fn secure_connection_with_responder() {
-        let (addr, responder) = spawn_responder(connection_response());
-        let local = LocalEndpoint::new("qsctl", DeviceType::Laptop);
-        let mut connection = Connection::open(addr, &local).unwrap().secure().unwrap();
+        let (addr, responder) = spawn_responder(connection_response(), |peer| {
+            let frame = peer.receive()?;
+            peer.send(&frame)
+        });
+        let (local, mut connection) = connect(addr);
 
         let message = local.connection_request();
         connection.write_message(&message).unwrap();
         assert_eq!(connection.read_message::<OfflineFrame>().unwrap(), message);
 
-        let responded = responder.join().unwrap().unwrap();
-        let request = responded.request.v1.unwrap().connection_request.unwrap();
+        let PeerView {
+            request,
+            auth_string,
+            response,
+        } = responder.join().unwrap().unwrap();
+        let request = request.v1.unwrap().connection_request.unwrap();
         assert_eq!(request.endpoint_id.as_deref(), Some(local.id.as_str()));
         assert_eq!(request.endpoint_name.as_deref(), Some("qsctl"));
-        assert_eq!(&responded.auth_string, connection.auth_string());
-        assert_eq!(responded.response, connection_response());
+        assert_eq!(&auth_string, connection.auth_string());
+        assert_eq!(response, connection_response());
+    }
+
+    #[test]
+    fn bytes_round_trip() {
+        let (addr, responder) = spawn_responder(connection_response(), |peer| {
+            for _ in 0..2 {
+                let frame = peer.receive()?;
+                peer.send(&frame)?;
+            }
+            Ok(())
+        });
+        let (_, mut connection) = connect(addr);
+
+        connection.send_bytes(b"hello").unwrap();
+        assert_eq!(connection.receive_bytes().unwrap(), b"hello");
+        responder.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn receive_bytes_answers_keep_alives() {
+        let (addr, responder) = spawn_responder(connection_response(), |peer| {
+            let mut keep_alive = keep_alive_ack(Some(3));
+            keep_alive
+                .v1
+                .as_mut()
+                .unwrap()
+                .keep_alive
+                .as_mut()
+                .unwrap()
+                .ack = Some(false);
+            peer.send(&keep_alive)?;
+            for frame in bytes_payload(1, b"hello") {
+                peer.send(&frame)?;
+            }
+            assert_eq!(peer.receive()?, keep_alive_ack(Some(3)));
+            Ok(())
+        });
+        let (_, mut connection) = connect(addr);
+
+        assert_eq!(connection.receive_bytes().unwrap(), b"hello");
+        responder.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn receive_bytes_fails_on_disconnection() {
+        let (addr, _responder) = spawn_responder(connection_response(), |peer| {
+            peer.send(&OfflineFrame {
+                version: Some(offline_frame::Version::V1.into()),
+                v1: Some(V1Frame {
+                    r#type: Some(v1_frame::FrameType::Disconnection.into()),
+                    ..Default::default()
+                }),
+            })
+        });
+        let (_, mut connection) = connect(addr);
+
+        let err = connection.receive_bytes().unwrap_err();
+        assert_eq!(err.to_string(), "peer disconnected");
     }
 
     #[test]
@@ -311,7 +459,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .response = Some(ResponseStatus::Reject.into());
-        let (addr, _responder) = spawn_responder(rejection);
+        let (addr, _responder) = spawn_responder(rejection, |_| Ok(()));
         let local = LocalEndpoint::new("qsctl", DeviceType::Laptop);
         let err = Connection::open(addr, &local)
             .unwrap()

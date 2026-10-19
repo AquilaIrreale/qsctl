@@ -49,7 +49,8 @@ pub fn parse_endpoint_info(info: &[u8]) -> Option<(DeviceType, Option<String>)> 
 /// written here: nothing follows the name. Peers advertise version 1, which may
 /// allow extra fields after the name; claiming it would promise a layout we
 /// don't produce, while version 0 should be accepted by any receiver. Version 0
-/// is also what NearDrop sends to real devices.
+/// is also what [NearDrop](https://github.com/grishka/NearDrop) sends to real
+/// devices.
 #[allow(dead_code, reason = "not used until the send command lands")]
 pub fn encode_endpoint_info(device_type: DeviceType, name: &str) -> Vec<u8> {
     let header = EndpointInfoHeader::new()

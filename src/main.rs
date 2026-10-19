@@ -2,6 +2,8 @@
 mod connection;
 mod discovery;
 mod endpoint;
+#[allow(dead_code, reason = "not used until the send command lands")]
+mod payload;
 mod proto;
 
 use std::time::Duration;
