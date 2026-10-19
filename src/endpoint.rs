@@ -51,7 +51,6 @@ pub fn parse_endpoint_info(info: &[u8]) -> Option<(DeviceType, Option<String>)> 
 /// don't produce, while version 0 should be accepted by any receiver. Version 0
 /// is also what [NearDrop](https://github.com/grishka/NearDrop) sends to real
 /// devices.
-#[allow(dead_code, reason = "not used until the send command lands")]
 pub fn encode_endpoint_info(device_type: DeviceType, name: &str) -> Vec<u8> {
     let header = EndpointInfoHeader::new()
         .with_version(0)

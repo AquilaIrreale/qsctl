@@ -1,19 +1,23 @@
-#[allow(dead_code, reason = "not used until the send command lands")]
 mod connection;
 mod discovery;
 mod endpoint;
-#[allow(dead_code, reason = "not used until the send command lands")]
 mod payload;
 mod proto;
-#[allow(dead_code, reason = "not used until the send command lands")]
 mod sharing;
 
+use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
+use connection::{Connection, LocalEndpoint};
 use discovery::Peer;
-use tracing::info;
+use endpoint::DeviceType;
+use sharing::OutgoingFile;
+use tracing::{debug, info};
+
+/// How long to scan for peers.
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -26,6 +30,17 @@ struct Cli {
 enum Command {
     /// List Quick Share peers visible on the local network
     ListPeers,
+    /// Send files to a Quick Share peer
+    Send {
+        /// Endpoint ID of the receiving peer, as shown by `list-peers`
+        endpoint_id: String,
+        /// Files to send
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// Name shown to the receiving device [default: this machine's hostname]
+        #[arg(long)]
+        device_name: Option<String>,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -35,12 +50,17 @@ fn main() -> anyhow::Result<()> {
 
     match Cli::parse().command {
         Command::ListPeers => list_peers(),
+        Command::Send {
+            endpoint_id,
+            files,
+            device_name,
+        } => send(&endpoint_id, &files, device_name),
     }
 }
 
 fn list_peers() -> anyhow::Result<()> {
     info!("Scanning for Quick Share devices...");
-    let peers = Peer::discover(Duration::from_secs(5)).context("discovery failed")?;
+    let peers = Peer::discover(DISCOVERY_TIMEOUT).context("discovery failed")?;
     for peer in peers {
         println!(
             "{} {} {:?} {:?}:{}",
@@ -52,4 +72,53 @@ fn list_peers() -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+fn send(endpoint_id: &str, paths: &[PathBuf], device_name: Option<String>) -> anyhow::Result<()> {
+    let files = paths
+        .iter()
+        .map(OutgoingFile::from_path)
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let device_name =
+        device_name.unwrap_or_else(|| gethostname::gethostname().to_string_lossy().into_owned());
+
+    info!("Scanning for Quick Share devices...");
+    let peer = Peer::discover(DISCOVERY_TIMEOUT)
+        .context("discovery failed")?
+        .into_iter()
+        .find(|peer| peer.endpoint_id() == endpoint_id)
+        .with_context(|| format!("no Quick Share device with ID {endpoint_id} found"))?;
+
+    let local = LocalEndpoint::new(device_name, DeviceType::Laptop);
+    let mut connection = connect(&peer, &local)?
+        .secure()
+        .context("securing connection")?;
+    sharing::exchange_paired_keys(&mut connection)?;
+
+    info!(
+        "PIN {}: check it matches the receiving device, then accept there",
+        sharing::pin(connection.auth_string())
+    );
+    sharing::introduce(&mut connection, &files)?;
+
+    info!("Sending {} file(s)...", files.len());
+    sharing::send_files(&mut connection, &files)?;
+    connection.close()?;
+    info!("Done");
+    Ok(())
+}
+
+/// Connects to the first of the peer's addresses that accepts.
+fn connect(peer: &Peer, local: &LocalEndpoint) -> anyhow::Result<Connection> {
+    for &ip in peer.addresses() {
+        let addr = (ip, peer.port()).into();
+        match Connection::open(addr, local) {
+            Ok(connection) => return Ok(connection),
+            Err(err) => debug!(%addr, "connection failed: {err:#}"),
+        }
+    }
+    bail!(
+        "could not connect to {} at any of its addresses",
+        peer.endpoint_id()
+    )
 }

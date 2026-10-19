@@ -29,6 +29,7 @@ prost-types = "0.14"
 rand = "0.8"
 crypto_provider_rustcrypto = { git = "https://beto-core.googlesource.com/beto-core.git", branch = "main" }
 mime_guess = "2"
+gethostname = "1"
 
 [build-dependencies]
 prost-build = "0.14"

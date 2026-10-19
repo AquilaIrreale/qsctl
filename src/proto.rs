@@ -5,11 +5,8 @@ mod generated {
     include!(concat!(env!("OUT_DIR"), "/protos.rs"));
 }
 
-// Not used outside tests until the connection code lands.
-#[allow(unused_imports)]
 /// Nearby Connections frames, exchanged on the raw connection.
 pub use generated::location::nearby::connections;
-#[allow(unused_imports)]
 /// Quick Share frames, carried as payloads over the secure channel.
 pub use generated::nearby::sharing::service::proto as sharing;
 
