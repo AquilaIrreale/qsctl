@@ -12,3 +12,4 @@ derive_more = { version = "2", features = ["display"] }
 anyhow = "1"
 getter-methods = "2"
 bitfield-struct = "0.13"
+clap = { version = "4", features = ["derive"] }
