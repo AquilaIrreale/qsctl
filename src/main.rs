@@ -2,6 +2,7 @@ mod discovery;
 
 use std::time::Duration;
 
+use anyhow::Context;
 use clap::{Parser, Subcommand};
 use discovery::Peer;
 
@@ -18,15 +19,15 @@ enum Command {
     ListPeers,
 }
 
-fn main() {
+fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
         Command::ListPeers => list_peers(),
     }
 }
 
-fn list_peers() {
+fn list_peers() -> anyhow::Result<()> {
     eprintln!("Scanning for Quick Share devices...");
-    let peers = Peer::discover(Duration::from_secs(5)).expect("discovery failed");
+    let peers = Peer::discover(Duration::from_secs(5)).context("discovery failed")?;
     for peer in peers {
         println!(
             "{} {} {:?} {:?}:{}",
@@ -37,4 +38,5 @@ fn list_peers() {
             peer.port()
         );
     }
+    Ok(())
 }
