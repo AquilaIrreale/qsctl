@@ -7,6 +7,7 @@ mod sharing;
 
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -15,7 +16,7 @@ use connection::{Connection, LocalEndpoint};
 use discovery::Peer;
 use endpoint::DeviceType;
 use sharing::OutgoingFile;
-use tracing::{debug, info};
+use tracing::{debug, error, info};
 
 /// How long to scan for peers.
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -44,15 +45,29 @@ enum Command {
     },
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    init_logging();
+    match run(cli.command) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            error!("{err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn init_logging() {
     tracing_subscriber::fmt()
         .with_writer(io::stderr)
         .without_time()
         .with_target(false)
         .with_ansi(io::stderr().is_terminal())
         .init();
+}
 
-    match Cli::parse().command {
+fn run(command: Command) -> anyhow::Result<()> {
+    match command {
         Command::ListPeers => list_peers(),
         Command::Send {
             endpoint_id,
