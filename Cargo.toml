@@ -32,6 +32,8 @@ mime_guess = "2"
 gethostname = "1"
 indicatif = "0.18"
 thiserror = "2"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
+ansi-to-tui = "8"
 
 [build-dependencies]
 prost-build = "0.14"
