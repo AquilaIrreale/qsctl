@@ -21,24 +21,154 @@ use crate::proto::sharing::{
 /// Length of a real `signed_data`, an ECDSA signature in DER form.
 const SIGNED_DATA_LEN: usize = 72;
 
-/// Exchanges paired key frames, which let devices signed in to related
-/// accounts recognise each other.
-///
-/// Without account certificates there is nothing real to prove, so this sends
-/// random data and reports being unable to verify the peer. The peer then treats
-/// us as an unknown device, which is enough to share with anyone accepting from
-/// everyone.
-pub fn exchange_paired_keys(connection: &mut SecureConnection) -> anyhow::Result<()> {
-    send(connection, paired_key_encryption()).context("sending paired key encryption")?;
-    receive(connection, FrameType::PairedKeyEncryption)?;
-    send(connection, paired_key_result()).context("sending paired key result")?;
-    let result = receive(connection, FrameType::PairedKeyResult)?;
-    let status = result
-        .paired_key_result
-        .and_then(|result| result.status)
-        .map(paired_key_result_frame::Status::try_from);
-    debug!(?status, "peer paired key result");
-    Ok(())
+/// A Quick Share session with a peer, over a secure connection.
+#[derive(Debug)]
+pub struct Session {
+    connection: SecureConnection,
+}
+
+impl Session {
+    /// Starts a session by exchanging paired key frames, which let devices
+    /// signed in to related accounts recognise each other.
+    ///
+    /// Without account certificates there is nothing real to prove, so this
+    /// sends random data and reports being unable to verify the peer. The peer
+    /// then treats us as an unknown device, which is enough to share with anyone
+    /// accepting from everyone.
+    pub fn start(connection: SecureConnection) -> anyhow::Result<Self> {
+        let mut session = Self { connection };
+        session
+            .send(paired_key_encryption())
+            .context("sending paired key encryption")?;
+        session.receive(FrameType::PairedKeyEncryption)?;
+        session
+            .send(paired_key_result())
+            .context("sending paired key result")?;
+        let result = session.receive(FrameType::PairedKeyResult)?;
+        let status = result
+            .paired_key_result
+            .and_then(|result| result.status)
+            .map(paired_key_result_frame::Status::try_from);
+        debug!(?status, "peer paired key result");
+        Ok(session)
+    }
+
+    /// The 4-digit PIN both devices show, for the users to compare.
+    pub fn pin(&self) -> String {
+        pin(self.connection.auth_string())
+    }
+
+    /// Offers `files` to the peer and, once the user on the other side accepts,
+    /// sends their contents, calling `on_progress` with each chunk's file and
+    /// length once it is sent. Fails with the peer's answer if they decline.
+    pub fn send_files(
+        &mut self,
+        files: &[OutgoingFile],
+        on_progress: impl FnMut(&OutgoingFile, u64),
+    ) -> anyhow::Result<()> {
+        self.introduce(files)?;
+        info!("Sending {} file(s)...", files.len());
+        self.send_contents(files, on_progress)
+    }
+
+    /// Offers `files` to the peer and waits for the user on the other side to
+    /// accept, failing with the peer's answer otherwise.
+    fn introduce(&mut self, files: &[OutgoingFile]) -> anyhow::Result<()> {
+        let introduction = V1Frame {
+            r#type: Some(FrameType::Introduction.into()),
+            introduction: Some(IntroductionFrame {
+                file_metadata: files
+                    .iter()
+                    .map(OutgoingFile::metadata)
+                    .collect::<anyhow::Result<_>>()?,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        self.send(introduction).context("sending introduction")?;
+
+        let response = self.receive(FrameType::Response)?;
+        let status = response
+            .connection_response
+            .and_then(|response| response.status)
+            .map(connection_response_frame::Status::try_from);
+        match status {
+            Some(Ok(connection_response_frame::Status::Accept)) => Ok(()),
+            Some(Ok(status)) => bail!("peer answered the introduction with {status:?}"),
+            Some(Err(_)) | None => bail!("peer sent no valid answer to the introduction"),
+        }
+    }
+
+    /// Sends the contents of `files`, which the peer accepted in
+    /// [`introduce`](Self::introduce), calling `on_progress` with each chunk's
+    /// file and length once it is sent.
+    fn send_contents(
+        &mut self,
+        files: &[OutgoingFile],
+        mut on_progress: impl FnMut(&OutgoingFile, u64),
+    ) -> anyhow::Result<()> {
+        for file in files {
+            let contents = fs::File::open(&file.path)
+                .with_context(|| format!("opening {}", file.path.display()))?;
+            let transfer = self
+                .connection
+                .send_file(file.payload_id, contents, file.size, |len| {
+                    on_progress(file, len);
+                })
+                .with_context(|| format!("sending {}", file.name))?;
+            if transfer == FileTransfer::Interrupted {
+                let frame = self
+                    .receive_frame()
+                    .with_context(|| format!("sending {}", file.name))?;
+                bail!(
+                    "peer sent {} while receiving {}",
+                    describe_frame_type(frame.r#type),
+                    file.name
+                );
+            }
+            info!("Sent {}", file.name);
+        }
+        Ok(())
+    }
+
+    /// Ends the session, closing the connection.
+    pub fn close(self) -> anyhow::Result<()> {
+        self.connection.close()
+    }
+
+    fn send(&mut self, frame: V1Frame) -> anyhow::Result<()> {
+        let frame = Frame {
+            version: Some(frame::Version::V1.into()),
+            v1: Some(frame),
+        };
+        self.connection.send_bytes(&frame.encode_to_vec())
+    }
+
+    /// Receives the next sharing frame, failing unless it is of type `expected`.
+    fn receive(&mut self, expected: FrameType) -> anyhow::Result<V1Frame> {
+        let frame = self
+            .receive_frame()
+            .with_context(|| format!("receiving {expected:?}"))?;
+        if frame.r#type != Some(expected.into()) {
+            bail!(
+                "expected {expected:?}, peer sent {}",
+                describe_frame_type(frame.r#type)
+            );
+        }
+        Ok(frame)
+    }
+
+    /// Receives the next sharing frame, failing if the peer cancelled.
+    fn receive_frame(&mut self) -> anyhow::Result<V1Frame> {
+        let bytes = self.connection.receive_bytes()?;
+        let frame = Frame::decode(bytes.as_slice())?
+            .v1
+            .context("sharing frame without v1 content")?;
+        if frame.r#type == Some(FrameType::Cancel.into()) {
+            bail!("peer cancelled the transfer");
+        }
+        Ok(frame)
+    }
 }
 
 fn paired_key_encryption() -> V1Frame {
@@ -132,9 +262,9 @@ fn file_type(mime_type: &Mime) -> file_metadata::Type {
     }
 }
 
-/// The 4-digit PIN both devices show, derived from the handshake's auth string
-/// as Nearby Share's `ToFourDigitString` does.
-pub fn pin(auth_string: &[u8]) -> String {
+/// Derives the 4-digit PIN from the handshake's auth string as Nearby Share's
+/// `ToFourDigitString` does.
+fn pin(auth_string: &[u8]) -> String {
     const MODULO: i32 = 9973;
     const BASE: i32 = 31;
 
@@ -145,95 +275,6 @@ pub fn pin(auth_string: &[u8]) -> String {
         multiplier = multiplier * BASE % MODULO;
     }
     format!("{:04}", hash.abs())
-}
-
-/// Offers `files` to the peer and waits for the user on the other side to
-/// accept, failing with the peer's answer otherwise.
-pub fn introduce(connection: &mut SecureConnection, files: &[OutgoingFile]) -> anyhow::Result<()> {
-    let introduction = V1Frame {
-        r#type: Some(FrameType::Introduction.into()),
-        introduction: Some(IntroductionFrame {
-            file_metadata: files
-                .iter()
-                .map(OutgoingFile::metadata)
-                .collect::<anyhow::Result<_>>()?,
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    send(connection, introduction).context("sending introduction")?;
-
-    let response = receive(connection, FrameType::Response)?;
-    let status = response
-        .connection_response
-        .and_then(|response| response.status)
-        .map(connection_response_frame::Status::try_from);
-    match status {
-        Some(Ok(connection_response_frame::Status::Accept)) => Ok(()),
-        Some(Ok(status)) => bail!("peer answered the introduction with {status:?}"),
-        Some(Err(_)) | None => bail!("peer sent no valid answer to the introduction"),
-    }
-}
-
-/// Sends the contents of `files`, which the peer accepted in [`introduce`],
-/// calling `on_progress` with each chunk's file and length once it is sent.
-pub fn send_files(
-    connection: &mut SecureConnection,
-    files: &[OutgoingFile],
-    mut on_progress: impl FnMut(&OutgoingFile, u64),
-) -> anyhow::Result<()> {
-    for file in files {
-        let contents = fs::File::open(&file.path)
-            .with_context(|| format!("opening {}", file.path.display()))?;
-        let transfer = connection
-            .send_file(file.payload_id, contents, file.size, |len| {
-                on_progress(file, len);
-            })
-            .with_context(|| format!("sending {}", file.name))?;
-        if transfer == FileTransfer::Interrupted {
-            let frame =
-                receive_frame(connection).with_context(|| format!("sending {}", file.name))?;
-            bail!(
-                "peer sent {} while receiving {}",
-                describe_frame_type(frame.r#type),
-                file.name
-            );
-        }
-        info!("Sent {}", file.name);
-    }
-    Ok(())
-}
-
-fn send(connection: &mut SecureConnection, frame: V1Frame) -> anyhow::Result<()> {
-    let frame = Frame {
-        version: Some(frame::Version::V1.into()),
-        v1: Some(frame),
-    };
-    connection.send_bytes(&frame.encode_to_vec())
-}
-
-/// Receives the next sharing frame, failing unless it is of type `expected`.
-fn receive(connection: &mut SecureConnection, expected: FrameType) -> anyhow::Result<V1Frame> {
-    let frame = receive_frame(connection).with_context(|| format!("receiving {expected:?}"))?;
-    if frame.r#type != Some(expected.into()) {
-        bail!(
-            "expected {expected:?}, peer sent {}",
-            describe_frame_type(frame.r#type)
-        );
-    }
-    Ok(frame)
-}
-
-/// Receives the next sharing frame, failing if the peer cancelled.
-fn receive_frame(connection: &mut SecureConnection) -> anyhow::Result<V1Frame> {
-    let bytes = connection.receive_bytes()?;
-    let frame = Frame::decode(bytes.as_slice())?
-        .v1
-        .context("sharing frame without v1 content")?;
-    if frame.r#type == Some(FrameType::Cancel.into()) {
-        bail!("peer cancelled the transfer");
-    }
-    Ok(frame)
 }
 
 /// Names a raw frame type for error messages.
@@ -249,6 +290,8 @@ fn describe_frame_type(frame_type: Option<i32>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
+
     use super::*;
     use crate::connection::testing::{Peer, connect, spawn_accepting_responder};
     use crate::proto::sharing::ConnectionResponseFrame;
@@ -282,9 +325,9 @@ mod tests {
             );
             peer_send(peer, paired_key_result())
         });
-        let (_, mut connection) = connect(addr);
+        let (_, connection) = connect(addr);
 
-        exchange_paired_keys(&mut connection).unwrap();
+        Session::start(connection).unwrap();
         responder.join().unwrap().unwrap();
     }
 
@@ -336,6 +379,12 @@ mod tests {
         assert!(err.to_string().ends_with("is not a regular file"));
     }
 
+    /// A session with the responder at `addr`, past the paired key exchange.
+    fn session(addr: SocketAddr) -> Session {
+        let (_, connection) = connect(addr);
+        Session { connection }
+    }
+
     fn answer(status: connection_response_frame::Status) -> V1Frame {
         V1Frame {
             r#type: Some(FrameType::Response.into()),
@@ -370,9 +419,9 @@ mod tests {
             assert_eq!(file.mime_type.as_deref(), Some("text/plain"));
             peer_send(peer, answer(connection_response_frame::Status::Accept))
         });
-        let (_, mut connection) = connect(addr);
+        let mut session = session(addr);
 
-        introduce(&mut connection, &[test_file()]).unwrap();
+        session.introduce(&[test_file()]).unwrap();
         responder.join().unwrap().unwrap();
     }
 
@@ -385,9 +434,9 @@ mod tests {
                 answer(connection_response_frame::Status::NotEnoughSpace),
             )
         });
-        let (_, mut connection) = connect(addr);
+        let mut session = session(addr);
 
-        let err = introduce(&mut connection, &[test_file()]).unwrap_err();
+        let err = session.introduce(&[test_file()]).unwrap_err();
         assert_eq!(
             err.to_string(),
             "peer answered the introduction with NotEnoughSpace"
@@ -404,10 +453,10 @@ mod tests {
             assert_eq!(peer.receive_file()?, (payload_id, b"hello".to_vec()));
             Ok(())
         });
-        let (_, mut connection) = connect(addr);
+        let mut session = session(addr);
 
         let mut sent_bytes = 0;
-        let sent = send_files(&mut connection, &[file], |_, len| sent_bytes += len);
+        let sent = session.send_contents(&[file], |_, len| sent_bytes += len);
         fs::remove_file(&path).unwrap();
         sent.unwrap();
         assert_eq!(sent_bytes, 5);
@@ -431,9 +480,9 @@ mod tests {
             while peer.receive().is_ok() {}
             Ok(())
         });
-        let (_, mut connection) = connect(addr);
+        let mut session = session(addr);
 
-        let sent = send_files(&mut connection, std::slice::from_ref(&file), |_, _| {});
+        let sent = session.send_contents(std::slice::from_ref(&file), |_, _| {});
         fs::remove_file(&path).unwrap();
         let err = sent.unwrap_err();
         assert_eq!(
@@ -458,9 +507,9 @@ mod tests {
             peer_receive(peer)?;
             peer_send(peer, paired_key_result())
         });
-        let (_, mut connection) = connect(addr);
+        let (_, connection) = connect(addr);
 
-        let err = exchange_paired_keys(&mut connection).unwrap_err();
+        let err = Session::start(connection).unwrap_err();
         assert_eq!(
             err.to_string(),
             "expected PairedKeyEncryption, peer sent PairedKeyResult"

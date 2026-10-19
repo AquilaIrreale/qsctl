@@ -19,7 +19,7 @@ use console::Console;
 use discovery::Peer;
 use endpoint::DeviceType;
 use ratatui::crossterm::style::Stylize;
-use sharing::OutgoingFile;
+use sharing::{OutgoingFile, Session};
 use tracing::{Level, debug, error, info};
 use tracing_subscriber::filter::Targets;
 use tracing_subscriber::prelude::*;
@@ -153,21 +153,22 @@ fn send(
     };
 
     let local = LocalEndpoint::new(device_name, DeviceType::Laptop);
-    let mut connection = connect(&peer, &local)?
+    let connection = connect(&peer, &local)?
         .secure()
         .context("securing connection")?;
-    sharing::exchange_paired_keys(&mut connection)?;
+    let mut session = Session::start(connection)?;
 
     info!(
         "PIN {}: check it matches the receiving device, then accept there",
-        sharing::pin(connection.auth_string())
+        session.pin()
     );
-    sharing::introduce(&mut connection, &files)?;
 
-    info!("Sending {} file(s)...", files.len());
-    let bar = progress.then(|| console.transfer_bar(files.iter().map(OutgoingFile::size).sum()));
-    let sent = sharing::send_files(&mut connection, &files, |file, len| {
-        if let Some(bar) = &bar {
+    let total = files.iter().map(OutgoingFile::size).sum();
+    // Created once sending starts, so no bar shows while the peer decides.
+    let mut bar = None;
+    let sent = session.send_files(&files, |file, len| {
+        if progress {
+            let bar = bar.get_or_insert_with(|| console.transfer_bar(total));
             bar.set_message(file.name().to_owned());
             bar.inc(len);
         }
@@ -176,7 +177,7 @@ fn send(
         bar.finish_and_clear();
     }
     sent?;
-    connection.close()?;
+    session.close()?;
     info!("Done");
     Ok(())
 }

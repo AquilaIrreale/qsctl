@@ -7,6 +7,7 @@
 //! encrypted with the D2D keys the handshake derived.
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
@@ -83,6 +84,7 @@ impl LocalEndpoint {
 }
 
 /// An open connection to a peer.
+#[derive(Debug)]
 pub struct Connection {
     stream: TcpStream,
 }
@@ -187,6 +189,16 @@ pub enum FileTransfer {
     /// The peer sent a bytes payload meanwhile, which
     /// [`SecureConnection::receive_bytes`] returns next.
     Interrupted,
+}
+
+/// Shows only the stream: the keys are redacted upstream anyway, and buffered
+/// payloads can be megabytes long.
+impl fmt::Debug for SecureConnection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecureConnection")
+            .field("stream", &self.stream)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SecureConnection {
