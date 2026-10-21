@@ -30,13 +30,19 @@ pub async fn choose_peer(console: &Console) -> anyhow::Result<Option<Peer>> {
     info!("Scanning for Quick Share devices...");
     let mut scan = Peer::scan()?;
     let held = console.hold_logs();
-    enable_raw_mode()?;
+    // Placing the picker asks the terminal for the cursor position, which not
+    // all terminals answer.
     let mut terminal = Terminal::with_options(
         CrosstermBackend::new(io::stderr()),
         TerminalOptions {
             viewport: Viewport::Inline(HEIGHT),
         },
+    )
+    .context(
+        "this terminal can't show the device picker; \
+         find the device with `qsctl list-peers` and pass its ID with --to",
     )?;
+    enable_raw_mode()?;
     let chosen = pick(&mut terminal, &mut scan, &held).await;
     // Blank the picker, leaving the cursor where it started.
     terminal.draw(|frame| frame.set_cursor_position(frame.area().as_position()))?;
