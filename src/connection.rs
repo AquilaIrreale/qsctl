@@ -18,8 +18,8 @@ use prost::Message;
 use rand::Rng;
 use rand::distributions::Alphanumeric;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::{TcpStream, ToSocketAddrs};
-use tokio::time::{Instant, timeout_at};
+use tokio::net::{self, TcpStream, ToSocketAddrs};
+use tokio::time::{self, Instant, timeout_at};
 use tracing::debug;
 use ukey2_connections::{
     D2DConnectionContextV1, D2DHandshakeContext, HandleMessageError, HandshakeImplementation,
@@ -42,6 +42,12 @@ const FILE_CHUNK_LEN: u64 = 512 * 1024;
 
 /// How long [`SecureConnection::close`] waits for the peer to hang up.
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long each of a peer's addresses gets to accept a connection.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the peer gets to complete [`Connection::secure`].
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How this device introduces itself to peers.
 #[derive(Debug, Clone)]
@@ -93,10 +99,10 @@ pub struct Connection {
 }
 
 impl Connection {
-    /// Connects to the first of `addrs` that accepts, and sends a connection
-    /// request introducing `local`.
+    /// Connects to the first of `addrs` that accepts within
+    /// [`CONNECT_TIMEOUT`], and sends a connection request introducing `local`.
     pub async fn open(addrs: impl ToSocketAddrs, local: &LocalEndpoint) -> anyhow::Result<Self> {
-        let stream = TcpStream::connect(addrs).await?;
+        let stream = connect(addrs, CONNECT_TIMEOUT).await?;
         let mut connection = Self { stream };
         connection
             .write_message(&local.connection_request())
@@ -114,8 +120,19 @@ impl Connection {
     }
 
     /// Runs the UKEY2 handshake as the initiator, then exchanges connection
-    /// responses: the peer's first, accepting the connection, then ours.
-    pub async fn secure(mut self) -> anyhow::Result<SecureConnection> {
+    /// responses: the peer's first, accepting the connection, then ours. Gives
+    /// up if the peer takes longer than [`HANDSHAKE_TIMEOUT`].
+    pub async fn secure(self) -> anyhow::Result<SecureConnection> {
+        self.secure_within(HANDSHAKE_TIMEOUT).await
+    }
+
+    async fn secure_within(self, timeout: Duration) -> anyhow::Result<SecureConnection> {
+        time::timeout(timeout, self.handshake())
+            .await
+            .map_err(|_elapsed| anyhow!("peer did not complete the handshake within {timeout:?}"))?
+    }
+
+    async fn handshake(mut self) -> anyhow::Result<SecureConnection> {
         let mut handshake = InitiatorD2DHandshakeContext::<RustCrypto>::new(
             HandshakeImplementation::PublicKeyInProtobuf,
             vec![NextProtocol::Aes256CbcHmacSha256],
@@ -391,6 +408,28 @@ impl SecureConnection {
 }
 
 /// Turns I/O errors meaning the peer went away into [`PeerClosed`].
+/// Connects to the first of `addrs` that accepts within `timeout`, failing with
+/// the last error otherwise. Like [`TcpStream::connect`], which would wait for
+/// as long as the system does for each address.
+async fn connect(addrs: impl ToSocketAddrs, timeout: Duration) -> io::Result<TcpStream> {
+    let mut last_err = None;
+    for addr in net::lookup_host(addrs).await? {
+        let err = match time::timeout(timeout, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(err)) => err,
+            Err(_elapsed) => io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{addr} did not answer within {timeout:?}"),
+            ),
+        };
+        debug!(%addr, "connection failed: {err}");
+        last_err = Some(err);
+    }
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "no addresses to connect to")
+    }))
+}
+
 fn peer_closed(err: anyhow::Error) -> anyhow::Error {
     match err.downcast_ref::<io::Error>().map(io::Error::kind) {
         Some(
@@ -886,6 +925,48 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), "peer answered the connection with Reject");
+    }
+
+    /// An address that never answers: TEST-NET-1 is reserved for
+    /// documentation, so connecting either times out or fails at once.
+    const UNREACHABLE: &str = "192.0.2.1:9";
+
+    #[tokio::test(flavor = "local")]
+    async fn connect_moves_on_from_unanswered_addresses() {
+        let listener = net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let addrs = [UNREACHABLE.parse().unwrap(), addr];
+        let stream = super::connect(addrs.as_slice(), Duration::from_millis(200))
+            .await
+            .unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), addr);
+    }
+
+    #[tokio::test(flavor = "local")]
+    async fn connect_fails_if_no_address_answers() {
+        assert!(
+            super::connect(UNREACHABLE, Duration::from_millis(200))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test(flavor = "local")]
+    async fn secure_gives_up_on_a_silent_peer() {
+        // The connection is accepted by the system, but nobody answers on it.
+        let listener = net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = LocalEndpoint::new("qsctl", DeviceType::Laptop);
+        let connection = Connection::open(listener.local_addr().unwrap(), &local)
+            .await
+            .unwrap();
+        let err = connection
+            .secure_within(Duration::from_millis(200))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "peer did not complete the handshake within 200ms"
+        );
     }
 
     #[tokio::test(flavor = "local")]
