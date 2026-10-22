@@ -16,9 +16,9 @@ use anyhow::{Context, bail};
 use clap::{ArgAction, Parser, Subcommand};
 use connection::{Connection, LocalEndpoint};
 use console::Console;
+use crossterm::style::Stylize;
 use discovery::Peer;
 use endpoint::DeviceType;
-use ratatui::crossterm::style::Stylize;
 use sharing::{OutgoingFile, Session};
 use tracing::{Level, error, info};
 use tracing_subscriber::filter::Targets;
@@ -60,11 +60,12 @@ enum Command {
     },
 }
 
-fn main() -> ExitCode {
+#[tokio::main(flavor = "local")]
+async fn main() -> ExitCode {
     let cli = Cli::parse();
     let console = Console::new();
     init_logging(cli.verbose, console.clone());
-    match run(cli.command, &console) {
+    match run(cli.command, &console).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             error!("{err:#}");
@@ -95,21 +96,23 @@ fn init_logging(verbosity: u8, console: Console) {
         .init();
 }
 
-fn run(command: Command, console: &Console) -> anyhow::Result<()> {
+async fn run(command: Command, console: &Console) -> anyhow::Result<()> {
     match command {
-        Command::ListPeers => list_peers(),
+        Command::ListPeers => list_peers().await,
         Command::Send {
             to,
             files,
             device_name,
             progress,
-        } => send(to.as_deref(), &files, device_name, progress, console),
+        } => send(to.as_deref(), &files, device_name, progress, console).await,
     }
 }
 
-fn list_peers() -> anyhow::Result<()> {
+async fn list_peers() -> anyhow::Result<()> {
     info!("Scanning for Quick Share devices...");
-    let peers = Peer::discover(DISCOVERY_TIMEOUT).context("discovery failed")?;
+    let peers = Peer::discover(DISCOVERY_TIMEOUT)
+        .await
+        .context("discovery failed")?;
     let hidden = if io::stdout().is_terminal() {
         "hidden".dark_grey().to_string()
     } else {
@@ -129,7 +132,7 @@ fn list_peers() -> anyhow::Result<()> {
 
 /// Sends the files at `paths` to the peer with id `to`, or one the user
 /// chooses, optionally showing progress.
-fn send(
+async fn send(
     to: Option<&str>,
     paths: &[PathBuf],
     device_name: Option<String>,
@@ -144,19 +147,23 @@ fn send(
         device_name.unwrap_or_else(|| gethostname::gethostname().to_string_lossy().into_owned());
 
     let peer = match to {
-        Some(endpoint_id) => find_peer(endpoint_id)?,
+        Some(endpoint_id) => find_peer(endpoint_id).await?,
         None if io::stdin().is_terminal() && io::stderr().is_terminal() => {
-            picker::choose_peer(console)?.context("no device chosen")?
+            picker::choose_peer(console)
+                .await?
+                .context("no device chosen")?
         }
         None => bail!("no target given; pass --to <ENDPOINT_ID> (see list-peers)"),
     };
 
     let local = LocalEndpoint::new(device_name, DeviceType::Laptop);
     let connection = Connection::open(peer.addresses(), &local)
+        .await
         .with_context(|| format!("connecting to {}", peer.endpoint_id()))?
         .secure()
+        .await
         .context("securing connection")?;
-    let mut session = Session::start(connection)?;
+    let mut session = Session::start(connection).await?;
 
     info!(
         "PIN {}: check it matches the receiving device, then accept there",
@@ -166,25 +173,28 @@ fn send(
     let total = files.iter().map(OutgoingFile::size).sum();
     // Created once sending starts, so no bar shows while the peer decides.
     let mut bar = None;
-    let sent = session.send_files(&files, |file, len| {
-        if progress {
-            let bar = bar.get_or_insert_with(|| console.transfer_bar(total));
-            bar.set_message(file.name().to_owned());
-            bar.inc(len);
-        }
-    });
+    let sent = session
+        .send_files(&files, |file, len| {
+            if progress {
+                let bar = bar.get_or_insert_with(|| console.transfer_bar(total));
+                bar.set_message(file.name().to_owned());
+                bar.inc(len);
+            }
+        })
+        .await;
     if let Some(bar) = bar {
         bar.finish_and_clear();
     }
     sent?;
-    session.close()?;
+    session.close().await?;
     info!("Done");
     Ok(())
 }
 
-fn find_peer(endpoint_id: &str) -> anyhow::Result<Peer> {
+async fn find_peer(endpoint_id: &str) -> anyhow::Result<Peer> {
     info!("Scanning for Quick Share devices...");
     Peer::find(endpoint_id, DISCOVERY_TIMEOUT)
+        .await
         .context("discovery failed")?
         .with_context(|| format!("no Quick Share device with ID {endpoint_id} found"))
 }

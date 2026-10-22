@@ -5,12 +5,13 @@
 //! written meanwhile appear above it.
 
 use std::io::{self, Stderr};
-use std::time::Duration;
 
 use ansi_to_tui::IntoText;
+use anyhow::Context;
+use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use futures_util::{Stream, StreamExt};
 use ratatui::backend::CrosstermBackend;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use ratatui::crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::Stylize;
 use ratatui::text::Line;
@@ -19,18 +20,15 @@ use ratatui::{Frame, Terminal, TerminalOptions, Viewport};
 use tracing::info;
 
 use crate::console::{Console, HeldLogs};
-use crate::discovery::{Peer, Scan};
+use crate::discovery::{Peer, SCAN_STOPPED};
 
 /// Lines taken by the picker: a header, then the peers.
 const HEIGHT: u16 = 6;
 
-/// How long to wait for a key press before checking the scan again.
-const POLL_INTERVAL: Duration = Duration::from_millis(100);
-
 /// Lets the user choose a peer, or returns `None` if they cancel.
-pub fn choose_peer(console: &Console) -> anyhow::Result<Option<Peer>> {
+pub async fn choose_peer(console: &Console) -> anyhow::Result<Option<Peer>> {
     info!("Scanning for Quick Share devices...");
-    let mut scan = Scan::start()?;
+    let mut scan = Peer::scan()?;
     let held = console.hold_logs();
     enable_raw_mode()?;
     let mut terminal = Terminal::with_options(
@@ -39,73 +37,106 @@ pub fn choose_peer(console: &Console) -> anyhow::Result<Option<Peer>> {
             viewport: Viewport::Inline(HEIGHT),
         },
     )?;
-    let chosen = pick(&mut terminal, &mut scan, &held);
+    let chosen = pick(&mut terminal, &mut scan, &held).await;
     // Blank the picker, leaving the cursor where it started.
     terminal.draw(|frame| frame.set_cursor_position(frame.area().as_position()))?;
     disable_raw_mode()?;
     chosen
 }
 
-fn pick(
+/// Redraws the picker whenever a key is pressed, the peers change or a log
+/// line arrives, until the user chooses or cancels.
+async fn pick(
     terminal: &mut Terminal<CrosstermBackend<Stderr>>,
-    scan: &mut Scan,
+    scan: &mut (impl Stream<Item = Vec<Peer>> + Unpin),
     held: &HeldLogs,
 ) -> anyhow::Result<Option<Peer>> {
-    let mut peers = scan.peers();
+    let mut keys = EventStream::new();
+    let mut peers = Vec::new();
     let mut selection = TableState::default();
     loop {
-        show_logs(terminal, &held.take())?;
+        let logs = held.take();
+        if !logs.is_empty() {
+            // Inserting lines above the picker asks the terminal for the cursor
+            // position (see `draw`), so the stream must let go of the input
+            // first. Dropping it does, but creating one takes the input briefly
+            // too, so the old stream goes before the new one comes.
+            drop(keys);
+            show_logs(terminal, &logs)?;
+            keys = EventStream::new();
+        }
         // Drawing an empty table clears the selection.
         if selection.selected().is_none() {
             selection.select_first();
         }
-        terminal.draw(|frame| draw(frame, &peers, &mut selection))?;
-        if event::poll(POLL_INTERVAL)?
-            && let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-        {
-            match key.code {
-                KeyCode::Up => selection.select_previous(),
-                KeyCode::Down => selection.select_next(),
-                KeyCode::Enter => {
-                    if let Some(peer) = selection.selected().and_then(|i| peers.get(i)) {
-                        return Ok(Some(peer.clone()));
+        draw(terminal, |frame| render(frame, &peers, &mut selection))?;
+        tokio::select! {
+            event = keys.next() => match event.transpose()? {
+                Some(Event::Key(key)) if key.kind == KeyEventKind::Press => match key.code {
+                    KeyCode::Up => selection.select_previous(),
+                    KeyCode::Down => selection.select_next(),
+                    KeyCode::Enter => {
+                        if let Some(peer) = selection.selected().and_then(|i| peers.get(i)) {
+                            return Ok(Some(peer.clone()));
+                        }
                     }
+                    KeyCode::Esc => return Ok(None),
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        return Ok(None);
+                    }
+                    _ => {}
+                },
+                // The stream let go of the terminal input to deliver this, so
+                // the cursor position query resizing makes can get through.
+                Some(Event::Resize(..)) => terminal.autoresize()?,
+                Some(_) => {}
+                None => return Ok(None),
+            },
+            update = scan.next() => {
+                let update = update.context(SCAN_STOPPED)?;
+                // Keep the same device selected, wherever it moved in the list.
+                let selected = selection.selected().and_then(|i| peers.get(i));
+                let hostname = selected.map(|peer| peer.hostname().to_owned());
+                peers = update;
+                if let Some(i) = peers
+                    .iter()
+                    .position(|peer| Some(peer.hostname()) == hostname.as_deref())
+                {
+                    selection.select(Some(i));
                 }
-                KeyCode::Esc => return Ok(None),
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    return Ok(None);
-                }
-                _ => {}
             }
-        }
-        if scan.update(Duration::ZERO)? {
-            // Keep the same device selected, wherever it moved in the list.
-            let selected = selection.selected().and_then(|i| peers.get(i));
-            let hostname = selected.map(|peer| peer.hostname().to_owned());
-            peers = scan.peers();
-            if let Some(i) = peers
-                .iter()
-                .position(|peer| Some(peer.hostname()) == hostname.as_deref())
-            {
-                selection.select(Some(i));
-            }
+            () = held.arrived() => {}
         }
     }
 }
 
+/// Draws a frame like [`Terminal::draw`], but without resizing the viewport
+/// first if the terminal size changed, and with the cursor hidden.
+///
+/// Resizing an inline viewport asks the terminal for the cursor position, and
+/// crossterm reads the answer from the same input as key presses. While an
+/// [`EventStream`] waits for a key, it holds that input, so the query would
+/// time out. [`pick`] therefore resizes only when the stream has just
+/// delivered [`Event::Resize`] and let go of the input. Until then, at most a
+/// frame or so is drawn at the old size.
+fn draw(
+    terminal: &mut Terminal<CrosstermBackend<Stderr>>,
+    render: impl FnOnce(&mut Frame),
+) -> io::Result<()> {
+    render(&mut terminal.get_frame());
+    terminal.apply_buffer()?;
+    Ok(())
+}
+
 /// Writes log lines above the picker.
 fn show_logs(terminal: &mut Terminal<CrosstermBackend<Stderr>>, logs: &[u8]) -> anyhow::Result<()> {
-    if logs.is_empty() {
-        return Ok(());
-    }
     let logs = Paragraph::new(logs.trim_ascii_end().into_text()?).wrap(Wrap { trim: false });
     let height = logs.line_count(terminal.size()?.width);
     terminal.insert_before(u16::try_from(height)?, |buf| logs.render(buf.area, buf))?;
     Ok(())
 }
 
-fn draw(frame: &mut Frame, peers: &[Peer], selection: &mut TableState) {
+fn render(frame: &mut Frame, peers: &[Peer], selection: &mut TableState) {
     let [header, list] =
         Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(frame.area());
     if !peers.is_empty() {

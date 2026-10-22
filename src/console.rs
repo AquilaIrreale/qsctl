@@ -11,6 +11,7 @@ use std::mem;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
+use tokio::sync::Notify;
 use tracing_subscriber::fmt::MakeWriter;
 
 /// Handle on stderr, making writers that put each log line above any
@@ -20,6 +21,8 @@ pub struct Console {
     bars: MultiProgress,
     /// Log lines held back while something else owns the screen.
     held: Arc<Mutex<Option<Vec<u8>>>>,
+    /// Signalled whenever a line is held back.
+    arrived: Arc<Notify>,
 }
 
 impl Console {
@@ -53,6 +56,7 @@ impl Console {
     fn write_line(&self, line: &[u8]) {
         if let Some(held) = self.lock_held().as_mut() {
             held.extend_from_slice(line);
+            self.arrived.notify_one();
             return;
         }
         self.bars.suspend(|| {
@@ -101,6 +105,13 @@ pub struct HeldLogs {
 }
 
 impl HeldLogs {
+    /// Waits until a line is held back, if none was since the last wait.
+    ///
+    /// Cancel-safe: a line held back meanwhile still ends the next wait.
+    pub async fn arrived(&self) {
+        self.console.arrived.notified().await;
+    }
+
     /// Takes the lines held back so far, leaving logs held.
     pub fn take(&self) -> Vec<u8> {
         self.console

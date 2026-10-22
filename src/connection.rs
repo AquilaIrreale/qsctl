@@ -8,15 +8,18 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
-use std::time::{Duration, Instant};
+use std::io;
+use std::task::{Context as TaskContext, Poll, Waker};
+use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
 use crypto_provider_rustcrypto::RustCrypto;
 use prost::Message;
 use rand::Rng;
 use rand::distributions::Alphanumeric;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpStream, ToSocketAddrs};
+use tokio::time::{Instant, timeout_at};
 use tracing::debug;
 use ukey2_connections::{
     D2DConnectionContextV1, D2DHandshakeContext, HandleMessageError, HandshakeImplementation,
@@ -92,26 +95,27 @@ pub struct Connection {
 impl Connection {
     /// Connects to the first of `addrs` that accepts, and sends a connection
     /// request introducing `local`.
-    pub fn open(addrs: impl ToSocketAddrs, local: &LocalEndpoint) -> anyhow::Result<Self> {
-        let stream = TcpStream::connect(addrs)?;
+    pub async fn open(addrs: impl ToSocketAddrs, local: &LocalEndpoint) -> anyhow::Result<Self> {
+        let stream = TcpStream::connect(addrs).await?;
         let mut connection = Self { stream };
         connection
             .write_message(&local.connection_request())
+            .await
             .context("sending connection request")?;
         Ok(connection)
     }
 
-    pub fn write_message(&mut self, message: &impl Message) -> anyhow::Result<()> {
-        write_frame(&mut self.stream, &message.encode_to_vec())
+    pub async fn write_message(&mut self, message: &impl Message) -> anyhow::Result<()> {
+        write_frame(&mut self.stream, &message.encode_to_vec()).await
     }
 
-    pub fn read_message<M: Message + Default>(&mut self) -> anyhow::Result<M> {
-        Ok(M::decode(read_frame(&mut self.stream)?.as_slice())?)
+    pub async fn read_message<M: Message + Default>(&mut self) -> anyhow::Result<M> {
+        Ok(M::decode(read_frame(&mut self.stream).await?.as_slice())?)
     }
 
     /// Runs the UKEY2 handshake as the initiator, then exchanges connection
     /// responses: the peer's first, accepting the connection, then ours.
-    pub fn secure(mut self) -> anyhow::Result<SecureConnection> {
+    pub async fn secure(mut self) -> anyhow::Result<SecureConnection> {
         let mut handshake = InitiatorD2DHandshakeContext::<RustCrypto>::new(
             HandshakeImplementation::PublicKeyInProtobuf,
             vec![NextProtocol::Aes256CbcHmacSha256],
@@ -120,18 +124,24 @@ impl Connection {
         let client_init = handshake
             .get_next_handshake_message()
             .context("no UKEY2 client init to send")?;
-        write_frame(&mut self.stream, &client_init).context("sending UKEY2 client init")?;
-        let server_init = read_frame(&mut self.stream).context("receiving UKEY2 server init")?;
+        write_frame(&mut self.stream, &client_init)
+            .await
+            .context("sending UKEY2 client init")?;
+        let server_init = read_frame(&mut self.stream)
+            .await
+            .context("receiving UKEY2 server init")?;
         if let Err(err) = handshake.handle_handshake_message(&server_init) {
             if let HandleMessageError::ErrorMessage(alert) = &err {
-                let _ = write_frame(&mut self.stream, alert);
+                let _ = write_frame(&mut self.stream, alert).await;
             }
             bail!("UKEY2 server init rejected: {err}");
         }
         let client_finished = handshake
             .get_next_handshake_message()
             .context("no UKEY2 client finished to send")?;
-        write_frame(&mut self.stream, &client_finished).context("sending UKEY2 client finished")?;
+        write_frame(&mut self.stream, &client_finished)
+            .await
+            .context("sending UKEY2 client finished")?;
 
         let auth_string = handshake
             .completed_handshake()?
@@ -142,6 +152,7 @@ impl Connection {
 
         let response: OfflineFrame = self
             .read_message()
+            .await
             .context("receiving connection response")?;
         let status = response
             .v1
@@ -154,6 +165,7 @@ impl Connection {
             Some(Err(_)) | None => bail!("peer sent no valid connection response"),
         }
         self.write_message(&connection_response())
+            .await
             .context("sending connection response")?;
 
         Ok(SecureConnection {
@@ -209,15 +221,17 @@ impl SecureConnection {
         &self.auth_string
     }
 
-    pub fn write_message(&mut self, message: &impl Message) -> anyhow::Result<()> {
+    pub async fn write_message(&mut self, message: &impl Message) -> anyhow::Result<()> {
         let frame = self
             .context
             .encode_message_to_peer::<RustCrypto>(&message.encode_to_vec(), None::<&[u8]>);
-        write_frame(&mut self.stream, &frame).map_err(peer_closed)
+        write_frame(&mut self.stream, &frame)
+            .await
+            .map_err(peer_closed)
     }
 
-    pub fn read_message<M: Message + Default>(&mut self) -> anyhow::Result<M> {
-        let frame = read_frame(&mut self.stream).map_err(peer_closed)?;
+    pub async fn read_message<M: Message + Default>(&mut self) -> anyhow::Result<M> {
+        let frame = read_frame(&mut self.stream).await.map_err(peer_closed)?;
         let message = self
             .context
             .decode_message_from_peer::<RustCrypto>(&frame, None::<&[u8]>)
@@ -226,22 +240,22 @@ impl SecureConnection {
     }
 
     /// Sends `data` as a bytes payload with a random id.
-    pub fn send_bytes(&mut self, data: &[u8]) -> anyhow::Result<()> {
+    pub async fn send_bytes(&mut self, data: &[u8]) -> anyhow::Result<()> {
         for frame in bytes_payload(rand::random(), data) {
-            self.write_message(&frame)?;
+            self.write_message(&frame).await?;
         }
         Ok(())
     }
 
     /// Returns the next complete bytes payload from the peer, answering
     /// keep-alives on the way. Fails with [`PeerClosed`] if the peer hangs up.
-    pub fn receive_bytes(&mut self) -> anyhow::Result<Vec<u8>> {
+    pub async fn receive_bytes(&mut self) -> anyhow::Result<Vec<u8>> {
         if let Some(data) = self.pending.pop_front() {
             return Ok(data);
         }
         loop {
-            let frame = self.read_message()?;
-            if let Some(data) = self.handle_frame(frame)? {
+            let frame = self.read_message().await?;
+            if let Some(data) = self.handle_frame(frame).await? {
                 return Ok(data);
             }
         }
@@ -253,10 +267,10 @@ impl SecureConnection {
     /// Between chunks, frames that arrived meanwhile are handled without
     /// waiting for more. Should one complete a bytes payload, such as a
     /// cancellation, sending stops and [`FileTransfer::Interrupted`] is returned.
-    pub fn send_file(
+    pub async fn send_file(
         &mut self,
         id: i64,
-        contents: impl Read,
+        contents: impl AsyncRead + Unpin,
         size: u64,
         mut on_chunk: impl FnMut(u64),
     ) -> anyhow::Result<FileTransfer> {
@@ -268,16 +282,18 @@ impl SecureConnection {
             let mut body = Vec::new();
             (&mut contents)
                 .take(FILE_CHUNK_LEN)
-                .read_to_end(&mut body)?;
+                .read_to_end(&mut body)
+                .await?;
             if body.is_empty() {
                 break;
             }
             let len = body.len() as u64;
-            self.write_message(&file_chunk(id, size, offset, body))?;
+            self.write_message(&file_chunk(id, size, offset, body))
+                .await?;
             offset += len;
             on_chunk(len);
 
-            self.handle_arrived_frames()?;
+            self.handle_arrived_frames().await?;
             if !self.pending.is_empty() {
                 return Ok(FileTransfer::Interrupted);
             }
@@ -285,43 +301,40 @@ impl SecureConnection {
         if offset != size {
             bail!("file shrank while sending: read {offset} of {size} bytes");
         }
-        self.write_message(&file_end(id, size))?;
+        self.write_message(&file_end(id, size)).await?;
         Ok(FileTransfer::Complete)
     }
 
     /// Waits for the peer to hang up, answering keep-alives meanwhile, then
     /// closes the connection. If the peer stays connected for
     /// [`DISCONNECT_TIMEOUT`], sends it a disconnection frame first.
-    pub fn close(self) -> anyhow::Result<()> {
-        self.close_within(DISCONNECT_TIMEOUT)
+    pub async fn close(self) -> anyhow::Result<()> {
+        self.close_within(DISCONNECT_TIMEOUT).await
     }
 
-    fn close_within(mut self, timeout: Duration) -> anyhow::Result<()> {
+    async fn close_within(mut self, timeout: Duration) -> anyhow::Result<()> {
         let deadline = Instant::now() + timeout;
-        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-            self.stream.set_read_timeout(Some(remaining))?;
-            let handled = self
-                .read_message()
-                .and_then(|frame| self.handle_frame(frame));
+        while let Ok(frame) = timeout_at(deadline, self.read_message()).await {
+            let handled = match frame {
+                Ok(frame) => self.handle_frame(frame).await,
+                Err(err) => Err(err),
+            };
             match handled {
                 Ok(Some(_)) => debug!("ignoring payload while closing"),
                 Ok(None) => {}
                 Err(err) if err.is::<PeerClosed>() => return Ok(()),
-                Err(err) => match err.downcast_ref::<io::Error>().map(io::Error::kind) {
-                    Some(io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => break,
-                    _ => return Err(err),
-                },
+                Err(err) => return Err(err),
             }
         }
 
         debug!("peer did not hang up, disconnecting");
-        self.write_message(&disconnection())?;
-        self.stream.shutdown(Shutdown::Both)?;
+        self.write_message(&disconnection()).await?;
+        self.stream.shutdown().await?;
         Ok(())
     }
 
     /// Handles one incoming frame, returning a bytes payload it completes.
-    fn handle_frame(&mut self, frame: OfflineFrame) -> anyhow::Result<Option<Vec<u8>>> {
+    async fn handle_frame(&mut self, frame: OfflineFrame) -> anyhow::Result<Option<Vec<u8>>> {
         use v1_frame::FrameType;
 
         let v1 = frame.v1.context("frame without v1 content")?;
@@ -332,7 +345,7 @@ impl SecureConnection {
                     .context("payload transfer frame without payload")?;
                 return self.reassembler.accept(transfer);
             }
-            Some(Ok(FrameType::KeepAlive)) => self.answer_keep_alive(v1.keep_alive)?,
+            Some(Ok(FrameType::KeepAlive)) => self.answer_keep_alive(v1.keep_alive).await?,
             Some(Ok(FrameType::Disconnection)) => return Err(PeerClosed.into()),
             frame_type => debug!(?frame_type, "ignoring frame"),
         }
@@ -340,10 +353,10 @@ impl SecureConnection {
     }
 
     /// Handles the frames that already arrived, queueing completed payloads.
-    fn handle_arrived_frames(&mut self) -> anyhow::Result<()> {
+    async fn handle_arrived_frames(&mut self) -> anyhow::Result<()> {
         while self.has_arrived()? {
-            let frame = self.read_message()?;
-            if let Some(data) = self.handle_frame(frame)? {
+            let frame = self.read_message().await?;
+            if let Some(data) = self.handle_frame(frame).await? {
                 self.pending.push_back(data);
             }
         }
@@ -351,23 +364,29 @@ impl SecureConnection {
     }
 
     /// Whether data from the peer is waiting to be read, or it hung up.
+    ///
+    /// Peeks rather than checking readiness, which can stay set after the data
+    /// was read, and never waits.
     fn has_arrived(&self) -> io::Result<bool> {
-        self.stream.set_nonblocking(true)?;
-        let peeked = self.stream.peek(&mut [0]);
-        self.stream.set_nonblocking(false)?;
-        match peeked {
-            Ok(_) => Ok(true),
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(false),
-            Err(err) => Err(err),
+        let mut byte = [0];
+        let mut cx = TaskContext::from_waker(Waker::noop());
+        match self.stream.poll_peek(&mut cx, &mut ReadBuf::new(&mut byte)) {
+            Poll::Ready(Ok(_)) => Ok(true),
+            Poll::Ready(Err(err)) => Err(err),
+            Poll::Pending => Ok(false),
         }
     }
 
-    fn answer_keep_alive(&mut self, keep_alive: Option<KeepAliveFrame>) -> anyhow::Result<()> {
+    async fn answer_keep_alive(
+        &mut self,
+        keep_alive: Option<KeepAliveFrame>,
+    ) -> anyhow::Result<()> {
         let keep_alive = keep_alive.unwrap_or_default();
         if keep_alive.ack == Some(true) {
             return Ok(());
         }
         self.write_message(&keep_alive_ack(keep_alive.seq_num))
+            .await
     }
 }
 
@@ -426,34 +445,35 @@ fn connection_response() -> OfflineFrame {
     }
 }
 
-fn write_frame(writer: &mut impl Write, frame: &[u8]) -> anyhow::Result<()> {
+async fn write_frame(writer: &mut (impl AsyncWrite + Unpin), frame: &[u8]) -> anyhow::Result<()> {
     if frame.len() > MAX_FRAME_LEN {
         bail!("frame of {} bytes exceeds {MAX_FRAME_LEN}", frame.len());
     }
     let len = u32::try_from(frame.len()).expect("MAX_FRAME_LEN fits in u32");
-    writer.write_all(&len.to_be_bytes())?;
-    writer.write_all(frame)?;
+    writer.write_all(&len.to_be_bytes()).await?;
+    writer.write_all(frame).await?;
     Ok(())
 }
 
-fn read_frame(reader: &mut impl Read) -> anyhow::Result<Vec<u8>> {
+async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> anyhow::Result<Vec<u8>> {
     let mut len = [0; 4];
-    reader.read_exact(&mut len)?;
+    reader.read_exact(&mut len).await?;
     let len = u32::from_be_bytes(len) as usize;
     if len > MAX_FRAME_LEN {
         bail!("peer sent a frame of {len} bytes, exceeding {MAX_FRAME_LEN}");
     }
     let mut frame = vec![0; len];
-    reader.read_exact(&mut frame)?;
+    reader.read_exact(&mut frame).await?;
     Ok(frame)
 }
 
 /// A scripted receiving side to test the client against, over localhost.
 #[cfg(test)]
 pub mod testing {
-    use std::net::{SocketAddr, TcpListener};
-    use std::thread::{self, JoinHandle};
+    use std::net::SocketAddr;
 
+    use tokio::net::TcpListener;
+    use tokio::task::{self, JoinHandle};
     use ukey2_connections::ServerD2DHandshakeContext;
 
     use super::*;
@@ -475,18 +495,18 @@ pub mod testing {
     }
 
     impl Peer {
-        pub fn send(&mut self, frame: &OfflineFrame) -> anyhow::Result<()> {
+        pub async fn send(&mut self, frame: &OfflineFrame) -> anyhow::Result<()> {
             let message = self
                 .context
                 .encode_message_to_peer::<RustCrypto>(&frame.encode_to_vec(), None::<&[u8]>);
-            write_frame(&mut self.stream, &message)
+            write_frame(&mut self.stream, &message).await
         }
 
-        pub fn receive(&mut self) -> anyhow::Result<OfflineFrame> {
+        pub async fn receive(&mut self) -> anyhow::Result<OfflineFrame> {
             let message = self
                 .context
                 .decode_message_from_peer::<RustCrypto>(
-                    &read_frame(&mut self.stream)?,
+                    &read_frame(&mut self.stream).await?,
                     None::<&[u8]>,
                 )
                 .map_err(|err| anyhow!("{err}"))?;
@@ -494,20 +514,21 @@ pub mod testing {
         }
 
         /// Sends `data` as a bytes payload.
-        pub fn send_bytes(&mut self, data: &[u8]) -> anyhow::Result<()> {
+        pub async fn send_bytes(&mut self, data: &[u8]) -> anyhow::Result<()> {
             for frame in bytes_payload(1, data) {
-                self.send(&frame)?;
+                self.send(&frame).await?;
             }
             Ok(())
         }
 
         /// Returns the id and contents of the next file payload, checking its
         /// chunks arrive in order. Fails on any other frame.
-        pub fn receive_file(&mut self) -> anyhow::Result<(i64, Vec<u8>)> {
+        pub async fn receive_file(&mut self) -> anyhow::Result<(i64, Vec<u8>)> {
             let mut contents = Vec::new();
             loop {
                 let transfer = self
-                    .receive()?
+                    .receive()
+                    .await?
                     .v1
                     .and_then(|v1| v1.payload_transfer)
                     .context("expected a payload transfer")?;
@@ -524,10 +545,10 @@ pub mod testing {
         }
 
         /// Returns the next complete bytes payload, ignoring other frames.
-        pub fn receive_bytes(&mut self) -> anyhow::Result<Vec<u8>> {
+        pub async fn receive_bytes(&mut self) -> anyhow::Result<Vec<u8>> {
             let mut reassembler = Reassembler::default();
             loop {
-                let transfer = self.receive()?.v1.and_then(|v1| v1.payload_transfer);
+                let transfer = self.receive().await?.v1.and_then(|v1| v1.payload_transfer);
                 if let Some(data) = transfer
                     .map(|t| reassembler.accept(t))
                     .transpose()?
@@ -539,28 +560,29 @@ pub mod testing {
         }
     }
 
-    /// Plays the receiving side: answers the handshake with `response`, then
-    /// runs `script` over the secured connection.
-    pub fn spawn_responder(
+    /// Plays the receiving side in a local task: answers the handshake with
+    /// `response`, then runs `script` over the secured connection.
+    pub async fn spawn_responder(
         response: OfflineFrame,
-        script: impl FnOnce(&mut Peer) -> anyhow::Result<()> + Send + 'static,
+        script: impl AsyncFnOnce(&mut Peer) -> anyhow::Result<()> + 'static,
     ) -> (SocketAddr, JoinHandle<anyhow::Result<PeerView>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let responder = thread::spawn(move || {
-            let (mut stream, _) = listener.accept()?;
-            let request = OfflineFrame::decode(read_frame(&mut stream)?.as_slice())?;
+        let responder = task::spawn_local(async move {
+            let (mut stream, _) = listener.accept().await?;
+            let request = OfflineFrame::decode(read_frame(&mut stream).await?.as_slice())?;
 
             let mut handshake = ServerD2DHandshakeContext::<RustCrypto>::new(
                 HandshakeImplementation::PublicKeyInProtobuf,
                 &[NextProtocol::Aes256CbcHmacSha256],
             );
-            handshake.handle_handshake_message(&read_frame(&mut stream)?)?;
+            handshake.handle_handshake_message(&read_frame(&mut stream).await?)?;
             write_frame(
                 &mut stream,
                 &handshake.get_next_handshake_message().unwrap(),
-            )?;
-            handshake.handle_handshake_message(&read_frame(&mut stream)?)?;
+            )
+            .await?;
+            handshake.handle_handshake_message(&read_frame(&mut stream).await?)?;
             let auth_string = handshake
                 .completed_handshake()?
                 .auth_string::<RustCrypto>()
@@ -568,10 +590,10 @@ pub mod testing {
                 .unwrap();
             let context = handshake.to_connection_context()?;
 
-            write_frame(&mut stream, &response.encode_to_vec())?;
-            let response = OfflineFrame::decode(read_frame(&mut stream)?.as_slice())?;
+            write_frame(&mut stream, &response.encode_to_vec()).await?;
+            let response = OfflineFrame::decode(read_frame(&mut stream).await?.as_slice())?;
 
-            script(&mut Peer { stream, context })?;
+            script(&mut Peer { stream, context }).await?;
             Ok(PeerView {
                 request,
                 auth_string,
@@ -582,43 +604,54 @@ pub mod testing {
     }
 
     /// Like [`spawn_responder`], accepting the connection.
-    pub fn spawn_accepting_responder(
-        script: impl FnOnce(&mut Peer) -> anyhow::Result<()> + Send + 'static,
+    pub async fn spawn_accepting_responder(
+        script: impl AsyncFnOnce(&mut Peer) -> anyhow::Result<()> + 'static,
     ) -> (SocketAddr, JoinHandle<anyhow::Result<PeerView>>) {
-        spawn_responder(connection_response(), script)
+        spawn_responder(connection_response(), script).await
     }
 
-    pub fn connect(addr: SocketAddr) -> (LocalEndpoint, SecureConnection) {
+    pub async fn connect(addr: SocketAddr) -> (LocalEndpoint, SecureConnection) {
         let local = LocalEndpoint::new("qsctl", DeviceType::Laptop);
-        let connection = Connection::open(addr, &local).unwrap().secure().unwrap();
+        let connection = Connection::open(addr, &local)
+            .await
+            .unwrap()
+            .secure()
+            .await
+            .unwrap();
         (local, connection)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
+    use std::pin::Pin;
+
+    use tokio::sync::oneshot;
 
     use super::testing::{Peer, PeerView, connect, spawn_accepting_responder, spawn_responder};
     use super::*;
 
-    #[test]
-    fn secure_connection_with_responder() {
-        let (addr, responder) = spawn_accepting_responder(|peer| {
-            let frame = peer.receive()?;
-            peer.send(&frame)
-        });
-        let (local, mut connection) = connect(addr);
+    #[tokio::test(flavor = "local")]
+    async fn secure_connection_with_responder() {
+        let (addr, responder) = spawn_accepting_responder(async |peer| {
+            let frame = peer.receive().await?;
+            peer.send(&frame).await
+        })
+        .await;
+        let (local, mut connection) = connect(addr).await;
 
         let message = local.connection_request();
-        connection.write_message(&message).unwrap();
-        assert_eq!(connection.read_message::<OfflineFrame>().unwrap(), message);
+        connection.write_message(&message).await.unwrap();
+        assert_eq!(
+            connection.read_message::<OfflineFrame>().await.unwrap(),
+            message
+        );
 
         let PeerView {
             request,
             auth_string,
             response,
-        } = responder.join().unwrap().unwrap();
+        } = responder.await.unwrap().unwrap();
         let request = request.v1.unwrap().connection_request.unwrap();
         assert_eq!(request.endpoint_id.as_deref(), Some(local.id.as_str()));
         assert_eq!(request.endpoint_name.as_deref(), Some("qsctl"));
@@ -626,20 +659,21 @@ mod tests {
         assert_eq!(response, connection_response());
     }
 
-    #[test]
-    fn bytes_round_trip() {
-        let (addr, responder) = spawn_accepting_responder(|peer| {
+    #[tokio::test(flavor = "local")]
+    async fn bytes_round_trip() {
+        let (addr, responder) = spawn_accepting_responder(async |peer| {
             for _ in 0..2 {
-                let frame = peer.receive()?;
-                peer.send(&frame)?;
+                let frame = peer.receive().await?;
+                peer.send(&frame).await?;
             }
             Ok(())
-        });
-        let (_, mut connection) = connect(addr);
+        })
+        .await;
+        let (_, mut connection) = connect(addr).await;
 
-        connection.send_bytes(b"hello").unwrap();
-        assert_eq!(connection.receive_bytes().unwrap(), b"hello");
-        responder.join().unwrap().unwrap();
+        connection.send_bytes(b"hello").await.unwrap();
+        assert_eq!(connection.receive_bytes().await.unwrap(), b"hello");
+        responder.await.unwrap().unwrap();
     }
 
     fn keep_alive_request(seq_num: u32) -> OfflineFrame {
@@ -648,25 +682,26 @@ mod tests {
         frame
     }
 
-    #[test]
-    fn receive_bytes_answers_keep_alives() {
-        let (addr, responder) = spawn_accepting_responder(|peer| {
-            peer.send(&keep_alive_request(3))?;
+    #[tokio::test(flavor = "local")]
+    async fn receive_bytes_answers_keep_alives() {
+        let (addr, responder) = spawn_accepting_responder(async |peer| {
+            peer.send(&keep_alive_request(3)).await?;
             for frame in bytes_payload(1, b"hello") {
-                peer.send(&frame)?;
+                peer.send(&frame).await?;
             }
-            assert_eq!(peer.receive()?, keep_alive_ack(Some(3)));
+            assert_eq!(peer.receive().await?, keep_alive_ack(Some(3)));
             Ok(())
-        });
-        let (_, mut connection) = connect(addr);
+        })
+        .await;
+        let (_, mut connection) = connect(addr).await;
 
-        assert_eq!(connection.receive_bytes().unwrap(), b"hello");
-        responder.join().unwrap().unwrap();
+        assert_eq!(connection.receive_bytes().await.unwrap(), b"hello");
+        responder.await.unwrap().unwrap();
     }
 
-    #[test]
-    fn receive_bytes_fails_on_disconnection() {
-        let (addr, _responder) = spawn_accepting_responder(|peer| {
+    #[tokio::test(flavor = "local")]
+    async fn receive_bytes_fails_on_disconnection() {
+        let (addr, _responder) = spawn_accepting_responder(async |peer| {
             peer.send(&OfflineFrame {
                 version: Some(offline_frame::Version::V1.into()),
                 v1: Some(V1Frame {
@@ -674,69 +709,81 @@ mod tests {
                     ..Default::default()
                 }),
             })
-        });
-        let (_, mut connection) = connect(addr);
+            .await
+        })
+        .await;
+        let (_, mut connection) = connect(addr).await;
 
-        let err = connection.receive_bytes().unwrap_err();
+        let err = connection.receive_bytes().await.unwrap_err();
         assert!(err.is::<PeerClosed>(), "unexpected error: {err:#}");
     }
 
-    #[test]
-    fn file_is_sent_in_chunks() {
+    #[tokio::test(flavor = "local")]
+    async fn file_is_sent_in_chunks() {
         let len = usize::try_from(FILE_CHUNK_LEN).unwrap() * 5 / 2;
         let contents: Vec<u8> = (0..=u8::MAX).cycle().take(len).collect();
         let expected = contents.clone();
-        let (addr, responder) = spawn_accepting_responder(move |peer| {
-            assert_eq!(peer.receive_file()?, (4, expected));
-            peer.send(&disconnection())
-        });
-        let (_, mut connection) = connect(addr);
+        let (addr, responder) = spawn_accepting_responder(async move |peer| {
+            assert_eq!(peer.receive_file().await?, (4, expected));
+            peer.send(&disconnection()).await
+        })
+        .await;
+        let (_, mut connection) = connect(addr).await;
 
         let mut chunks = Vec::new();
         let transfer = connection
             .send_file(4, contents.as_slice(), contents.len() as u64, |len| {
                 chunks.push(len);
             })
+            .await
             .unwrap();
         assert_eq!(transfer, FileTransfer::Complete);
         assert_eq!(chunks, [FILE_CHUNK_LEN, FILE_CHUNK_LEN, FILE_CHUNK_LEN / 2]);
-        connection.close().unwrap();
-        responder.join().unwrap().unwrap();
+        connection.close().await.unwrap();
+        responder.await.unwrap().unwrap();
     }
 
     /// Reads frames until the connection fails, keeping it open meanwhile.
-    fn drain(peer: &mut Peer) {
-        while peer.receive().is_ok() {}
+    async fn drain(peer: &mut Peer) {
+        while peer.receive().await.is_ok() {}
     }
 
     /// Reads `data`, waiting for `gate` before reading past its first chunk.
     struct GatedReader {
         data: io::Cursor<Vec<u8>>,
-        gate: Option<mpsc::Receiver<()>>,
+        gate: Option<oneshot::Receiver<()>>,
     }
 
-    impl Read for GatedReader {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    impl AsyncRead for GatedReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
             if self.data.position() >= FILE_CHUNK_LEN
-                && let Some(gate) = self.gate.take()
+                && let Some(gate) = self.gate.as_mut()
             {
-                gate.recv().unwrap();
+                if Pin::new(gate).poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                self.gate = None;
             }
-            self.data.read(buf)
+            Pin::new(&mut self.data).poll_read(cx, buf)
         }
     }
 
-    #[test]
-    fn send_file_stops_when_peer_sends_payload() {
-        let (opened, gate) = mpsc::channel();
-        let (addr, responder) = spawn_accepting_responder(move |peer| {
-            peer.receive()?;
-            peer.send_bytes(b"stop")?;
-            opened.send(())?;
-            drain(peer);
+    #[tokio::test(flavor = "local")]
+    async fn send_file_stops_when_peer_sends_payload() {
+        let (opened, gate) = oneshot::channel();
+        let (addr, responder) = spawn_accepting_responder(async move |peer| {
+            peer.receive().await?;
+            peer.send_bytes(b"stop").await?;
+            let _ = opened.send(());
+            drain(peer).await;
             Ok(())
-        });
-        let (_, mut connection) = connect(addr);
+        })
+        .await;
+        let (_, mut connection) = connect(addr).await;
 
         let size = FILE_CHUNK_LEN * 4;
         let contents = GatedReader {
@@ -746,65 +793,81 @@ mod tests {
         let mut chunks = 0;
         let transfer = connection
             .send_file(1, contents, size, |_| chunks += 1)
+            .await
             .unwrap();
         assert_eq!(transfer, FileTransfer::Interrupted);
         assert_eq!(chunks, 2);
-        assert_eq!(connection.receive_bytes().unwrap(), b"stop");
+        assert_eq!(connection.receive_bytes().await.unwrap(), b"stop");
         drop(connection);
-        responder.join().unwrap().unwrap();
+        responder.await.unwrap().unwrap();
     }
 
-    #[test]
-    fn send_file_fails_when_peer_hangs_up() {
-        let (addr, _responder) = spawn_accepting_responder(|peer| peer.receive().map(drop));
-        let (_, mut connection) = connect(addr);
+    #[tokio::test(flavor = "local")]
+    async fn send_file_fails_when_peer_hangs_up() {
+        let (addr, _responder) =
+            spawn_accepting_responder(async |peer| peer.receive().await.map(drop)).await;
+        let (_, mut connection) = connect(addr).await;
 
         let size = FILE_CHUNK_LEN * 40;
-        let contents = io::repeat(0).take(size);
-        let err = connection.send_file(1, contents, size, |_| {}).unwrap_err();
+        let contents = tokio::io::repeat(0).take(size);
+        let err = connection
+            .send_file(1, contents, size, |_| {})
+            .await
+            .unwrap_err();
         assert!(err.is::<PeerClosed>(), "unexpected error: {err:#}");
     }
 
-    #[test]
-    fn send_file_fails_if_contents_are_short() {
-        let (addr, _responder) = spawn_accepting_responder(|peer| {
-            drain(peer);
+    #[tokio::test(flavor = "local")]
+    async fn send_file_fails_if_contents_are_short() {
+        let (addr, _responder) = spawn_accepting_responder(async |peer| {
+            drain(peer).await;
             Ok(())
-        });
-        let (_, mut connection) = connect(addr);
+        })
+        .await;
+        let (_, mut connection) = connect(addr).await;
 
-        let err = connection.send_file(1, &b"abc"[..], 5, |_| {}).unwrap_err();
+        let err = connection
+            .send_file(1, &b"abc"[..], 5, |_| {})
+            .await
+            .unwrap_err();
         assert_eq!(
             err.to_string(),
             "file shrank while sending: read 3 of 5 bytes"
         );
     }
 
-    #[test]
-    fn close_returns_when_peer_hangs_up() {
-        let (addr, responder) = spawn_accepting_responder(|_| Ok(()));
-        let (_, connection) = connect(addr);
+    #[tokio::test(flavor = "local")]
+    async fn close_returns_when_peer_hangs_up() {
+        let (addr, responder) = spawn_accepting_responder(async |_| Ok(())).await;
+        let (_, connection) = connect(addr).await;
 
-        responder.join().unwrap().unwrap();
-        connection.close_within(Duration::from_secs(5)).unwrap();
+        responder.await.unwrap().unwrap();
+        connection
+            .close_within(Duration::from_secs(5))
+            .await
+            .unwrap();
     }
 
-    #[test]
-    fn close_disconnects_a_lingering_peer() {
-        let (addr, responder) = spawn_accepting_responder(|peer| {
-            peer.send(&keep_alive_request(1))?;
-            assert_eq!(peer.receive()?, keep_alive_ack(Some(1)));
-            assert_eq!(peer.receive()?, disconnection());
+    #[tokio::test(flavor = "local")]
+    async fn close_disconnects_a_lingering_peer() {
+        let (addr, responder) = spawn_accepting_responder(async |peer| {
+            peer.send(&keep_alive_request(1)).await?;
+            assert_eq!(peer.receive().await?, keep_alive_ack(Some(1)));
+            assert_eq!(peer.receive().await?, disconnection());
             Ok(())
-        });
-        let (_, connection) = connect(addr);
+        })
+        .await;
+        let (_, connection) = connect(addr).await;
 
-        connection.close_within(Duration::from_millis(200)).unwrap();
-        responder.join().unwrap().unwrap();
+        connection
+            .close_within(Duration::from_millis(200))
+            .await
+            .unwrap();
+        responder.await.unwrap().unwrap();
     }
 
-    #[test]
-    fn secure_fails_when_peer_rejects() {
+    #[tokio::test(flavor = "local")]
+    async fn secure_fails_when_peer_rejects() {
         let mut rejection = connection_response();
         rejection
             .v1
@@ -814,30 +877,30 @@ mod tests {
             .as_mut()
             .unwrap()
             .response = Some(ResponseStatus::Reject.into());
-        let (addr, _responder) = spawn_responder(rejection, |_| Ok(()));
+        let (addr, _responder) = spawn_responder(rejection, async |_| Ok(())).await;
         let local = LocalEndpoint::new("qsctl", DeviceType::Laptop);
         let err = Connection::open(addr, &local)
+            .await
             .unwrap()
             .secure()
-            .err()
-            .unwrap();
+            .await
+            .unwrap_err();
         assert_eq!(err.to_string(), "peer answered the connection with Reject");
     }
 
-    #[test]
-    fn frame_round_trip() {
+    #[tokio::test(flavor = "local")]
+    async fn frame_round_trip() {
         let mut buf = Vec::new();
-        write_frame(&mut buf, b"hello").unwrap();
+        write_frame(&mut buf, b"hello").await.unwrap();
         assert_eq!(buf, b"\0\0\0\x05hello");
-        assert_eq!(read_frame(&mut buf.as_slice()).unwrap(), b"hello");
+        assert_eq!(read_frame(&mut buf.as_slice()).await.unwrap(), b"hello");
     }
 
-    #[test]
-    fn read_frame_rejects_oversized_length() {
+    #[tokio::test(flavor = "local")]
+    async fn read_frame_rejects_oversized_length() {
         let len = u32::try_from(MAX_FRAME_LEN + 1).unwrap().to_be_bytes();
-        assert!(read_frame(&mut len.as_slice()).is_err());
+        assert!(read_frame(&mut len.as_slice()).await.is_err());
     }
-
     #[test]
     fn local_endpoint_id_is_four_alphanumerics() {
         let local = LocalEndpoint::new("qsctl", DeviceType::Laptop);

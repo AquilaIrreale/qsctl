@@ -7,18 +7,27 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{SocketAddr, SocketAddrV6};
-use std::time::{Duration, Instant};
+use std::pin::pin;
+use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD_INDIFFERENT as B64;
+use futures_util::{Stream, StreamExt, future};
 use getter_methods::Getters;
-use mdns_sd::{Receiver, RecvTimeoutError, ResolvedService, ScopedIp, ServiceDaemon, ServiceEvent};
+use mdns_sd::{ResolvedService, ScopedIp, ServiceDaemon, ServiceEvent};
+use tokio::time;
 use tracing::warn;
 
 use crate::endpoint::{DeviceType, parse_endpoint_info};
 
 pub const SERVICE_TYPE: &str = "_FC9F5ED42C8A._tcp.local.";
+
+/// Why a scan ended, which only happens if the mDNS daemon stops.
+pub const SCAN_STOPPED: &str = "mDNS daemon stopped during discovery";
+
+/// Most browsing events applied at once, when several are ready together.
+const EVENT_BATCH: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq, Getters)]
 pub struct Peer {
@@ -41,42 +50,63 @@ impl Peer {
         self.name.as_deref()
     }
 
+    /// Browses the local network for Quick Share peers, yielding the visible
+    /// ones, ordered by endpoint id, each time they change. Events that arrive
+    /// together are applied together.
+    ///
+    /// Browsing stops when the stream is dropped. The stream only ends if the
+    /// mDNS daemon stops.
+    pub fn scan() -> anyhow::Result<impl Stream<Item = Vec<Self>> + Unpin> {
+        let mdns = ServiceDaemon::new()?;
+        let events = mdns.browse(SERVICE_TYPE)?.into_stream();
+        let mut scan = Scan {
+            mdns,
+            peers: HashMap::new(),
+            skipped: HashSet::new(),
+        };
+        Ok(events.ready_chunks(EVENT_BATCH).filter_map(move |events| {
+            let changed = events
+                .into_iter()
+                .fold(false, |changed, event| scan.apply(event) | changed);
+            future::ready(changed.then(|| scan.peers()))
+        }))
+    }
+
     /// Browses the local network for `timeout` and returns every Quick Share peer
     /// that was resolved and not withdrawn in the meantime.
-    pub fn discover(timeout: Duration) -> anyhow::Result<Vec<Self>> {
-        let mut scan = Scan::start()?;
-        let deadline = Instant::now() + timeout;
-        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-            scan.update(remaining)?;
+    pub async fn discover(timeout: Duration) -> anyhow::Result<Vec<Self>> {
+        let mut deadline = pin!(time::sleep(timeout));
+        let peers = Self::scan()?
+            .take_until(deadline.as_mut())
+            .fold(Vec::new(), |_, peers| future::ready(peers))
+            .await;
+        if !deadline.is_elapsed() {
+            bail!(SCAN_STOPPED);
         }
-        Ok(scan.peers())
+        Ok(peers)
     }
 
     /// Browses the local network until the peer with `endpoint_id` shows up,
     /// for at most `timeout`.
-    pub fn find(endpoint_id: &str, timeout: Duration) -> anyhow::Result<Option<Self>> {
-        let mut scan = Scan::start()?;
-        let deadline = Instant::now() + timeout;
-        loop {
-            let peer = scan
-                .peers()
-                .into_iter()
-                .find(|peer| peer.endpoint_id == endpoint_id);
-            if peer.is_some() {
-                return Ok(peer);
-            }
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return Ok(None);
-            };
-            scan.update(remaining)?;
+    pub async fn find(endpoint_id: &str, timeout: Duration) -> anyhow::Result<Option<Self>> {
+        let wanted = |peers: Vec<Self>| {
+            future::ready(
+                peers
+                    .into_iter()
+                    .find(|peer| peer.endpoint_id == endpoint_id),
+            )
+        };
+        match time::timeout(timeout, Self::scan()?.filter_map(wanted).next()).await {
+            Ok(Some(peer)) => Ok(Some(peer)),
+            Ok(None) => bail!(SCAN_STOPPED),
+            Err(_elapsed) => Ok(None),
         }
     }
 }
 
-/// An ongoing scan for Quick Share peers, stopped when dropped.
-pub struct Scan {
+/// The state of a scan, which stops browsing when dropped.
+struct Scan {
     mdns: ServiceDaemon,
-    events: Receiver<ServiceEvent>,
     /// Peers by mDNS service full name.
     peers: HashMap<String, Peer>,
     /// Non-compliant services already warned about.
@@ -84,44 +114,8 @@ pub struct Scan {
 }
 
 impl Scan {
-    pub fn start() -> anyhow::Result<Self> {
-        let mdns = ServiceDaemon::new()?;
-        let events = mdns.browse(SERVICE_TYPE)?;
-        Ok(Self {
-            mdns,
-            events,
-            peers: HashMap::new(),
-            skipped: HashSet::new(),
-        })
-    }
-
-    /// Waits up to `timeout` for the set of peers to change, returning whether
-    /// it did. News that arrived together with the change is applied too.
-    pub fn update(&mut self, timeout: Duration) -> anyhow::Result<bool> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            match self
-                .events
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            {
-                Ok(event) => {
-                    if self.apply(event) {
-                        while let Ok(event) = self.events.try_recv() {
-                            self.apply(event);
-                        }
-                        return Ok(true);
-                    }
-                }
-                Err(RecvTimeoutError::Timeout) => return Ok(false),
-                Err(RecvTimeoutError::Disconnected) => {
-                    bail!("mDNS daemon stopped during discovery")
-                }
-            }
-        }
-    }
-
     /// The peers currently visible, ordered by endpoint id.
-    pub fn peers(&self) -> Vec<Peer> {
+    fn peers(&self) -> Vec<Peer> {
         let mut peers: Vec<Peer> = self.peers.values().cloned().collect();
         peers.sort_by(|a, b| a.endpoint_id.cmp(&b.endpoint_id));
         peers
