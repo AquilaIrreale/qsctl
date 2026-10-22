@@ -3,12 +3,14 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::time::Duration;
 
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow, bail};
 use getter_methods::Getters;
 use mime_guess::{Mime, mime};
 use prost::Message;
 use rand::Rng;
+use tokio::time;
 use tracing::{debug, info};
 
 use crate::connection::{FileTransfer, SecureConnection};
@@ -20,6 +22,9 @@ use crate::proto::sharing::{
 
 /// Length of a real `signed_data`, an ECDSA signature in DER form.
 const SIGNED_DATA_LEN: usize = 72;
+
+/// How long the peer gets to complete the paired key exchange.
+const PAIRED_KEY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A Quick Share session with a peer, over a secure connection.
 #[derive(Debug)]
@@ -35,24 +40,37 @@ impl Session {
     /// sends random data and reports being unable to verify the peer. The peer
     /// then treats us as an unknown device, which is enough to share with anyone
     /// accepting from everyone.
+    ///
+    /// Gives up if the peer takes longer than [`PAIRED_KEY_TIMEOUT`].
     pub async fn start(connection: SecureConnection) -> anyhow::Result<Self> {
+        Self::start_within(connection, PAIRED_KEY_TIMEOUT).await
+    }
+
+    async fn start_within(connection: SecureConnection, timeout: Duration) -> anyhow::Result<Self> {
         let mut session = Self { connection };
-        session
-            .send(paired_key_encryption())
+        time::timeout(timeout, session.exchange_paired_keys())
+            .await
+            .map_err(|_elapsed| {
+                anyhow!("peer did not complete the paired key exchange within {timeout:?}")
+            })??;
+        Ok(session)
+    }
+
+    async fn exchange_paired_keys(&mut self) -> anyhow::Result<()> {
+        self.send(paired_key_encryption())
             .await
             .context("sending paired key encryption")?;
-        session.receive(FrameType::PairedKeyEncryption).await?;
-        session
-            .send(paired_key_result())
+        self.receive(FrameType::PairedKeyEncryption).await?;
+        self.send(paired_key_result())
             .await
             .context("sending paired key result")?;
-        let result = session.receive(FrameType::PairedKeyResult).await?;
+        let result = self.receive(FrameType::PairedKeyResult).await?;
         let status = result
             .paired_key_result
             .and_then(|result| result.status)
             .map(paired_key_result_frame::Status::try_from);
         debug!(?status, "peer paired key result");
-        Ok(session)
+        Ok(())
     }
 
     /// The 4-digit PIN both devices show, for the users to compare.
@@ -341,6 +359,24 @@ mod tests {
 
         Session::start(connection).await.unwrap();
         responder.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "local")]
+    async fn start_gives_up_on_a_silent_peer() {
+        let (addr, _responder) = spawn_accepting_responder(async |peer| {
+            while peer.receive().await.is_ok() {}
+            Ok(())
+        })
+        .await;
+        let (_, connection) = connect(addr).await;
+
+        let err = Session::start_within(connection, Duration::from_millis(200))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "peer did not complete the paired key exchange within 200ms"
+        );
     }
 
     #[test]
