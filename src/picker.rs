@@ -11,7 +11,7 @@ use anyhow::Context;
 use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use futures_util::{Stream, StreamExt};
-use ratatui::backend::CrosstermBackend;
+use ratatui::backend::{Backend, ClearType, CrosstermBackend};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::Stylize;
 use ratatui::text::Line;
@@ -32,20 +32,15 @@ pub async fn choose_peer(console: &Console) -> anyhow::Result<Option<Peer>> {
     let held = console.hold_logs();
     // Placing the picker asks the terminal for the cursor position, which not
     // all terminals answer.
-    let mut terminal = Terminal::with_options(
-        CrosstermBackend::new(io::stderr()),
-        TerminalOptions {
-            viewport: Viewport::Inline(HEIGHT),
-        },
-    )
-    .context(
+    let mut terminal = inline_terminal().context(
         "this terminal can't show the device picker; \
          find the device with `qsctl list-peers` and pass its ID with --to",
     )?;
     enable_raw_mode()?;
     let chosen = pick(&mut terminal, &mut scan, &held).await;
     // Blank the picker, leaving the cursor where it started.
-    terminal.draw(|frame| frame.set_cursor_position(frame.area().as_position()))?;
+    draw(&mut terminal, |_| {})?;
+    terminal.show_cursor()?;
     disable_raw_mode()?;
     chosen
 }
@@ -92,9 +87,16 @@ async fn pick(
                     }
                     _ => {}
                 },
-                // The stream let go of the terminal input to deliver this, so
-                // the cursor position query resizing makes can get through.
-                Some(Event::Resize(..)) => terminal.autoresize()?,
+                // Rather than let ratatui resize, which clears the whole screen
+                // when the terminal narrows, clear only the picker and place it
+                // anew. `draw` left the cursor at its top left corner, which
+                // stays at the start of its line even if the terminal rewrapped
+                // lines. The stream let go of the terminal input to deliver
+                // this, so placing the picker can ask for the cursor position.
+                Some(Event::Resize(..)) => {
+                    terminal.backend_mut().clear_region(ClearType::AfterCursor)?;
+                    *terminal = inline_terminal()?;
+                }
                 Some(_) => {}
                 None => return Ok(None),
             },
@@ -117,21 +119,35 @@ async fn pick(
 }
 
 /// Draws a frame like [`Terminal::draw`], but without resizing the viewport
-/// first if the terminal size changed, and with the cursor hidden.
+/// first if the terminal size changed, and leaving the cursor hidden at the
+/// viewport's top left corner.
 ///
 /// Resizing an inline viewport asks the terminal for the cursor position, and
 /// crossterm reads the answer from the same input as key presses. While an
 /// [`EventStream`] waits for a key, it holds that input, so the query would
 /// time out. [`pick`] therefore resizes only when the stream has just
-/// delivered [`Event::Resize`] and let go of the input. Until then, at most a
-/// frame or so is drawn at the old size.
+/// delivered [`Event::Resize`] and let go of the input, using the cursor to
+/// find where the picker went. Until then, at most a frame or so is drawn at
+/// the old size.
 fn draw(
     terminal: &mut Terminal<CrosstermBackend<Stderr>>,
     render: impl FnOnce(&mut Frame),
 ) -> io::Result<()> {
-    render(&mut terminal.get_frame());
+    let mut frame = terminal.get_frame();
+    let origin = frame.area().as_position();
+    render(&mut frame);
     terminal.apply_buffer()?;
-    Ok(())
+    terminal.set_cursor_position(origin)
+}
+
+/// A terminal whose inline viewport for the picker starts at the cursor.
+fn inline_terminal() -> io::Result<Terminal<CrosstermBackend<Stderr>>> {
+    Terminal::with_options(
+        CrosstermBackend::new(io::stderr()),
+        TerminalOptions {
+            viewport: Viewport::Inline(HEIGHT),
+        },
+    )
 }
 
 /// Writes log lines above the picker.
