@@ -11,6 +11,7 @@ include = [
     "/third_party/nearby/sharing/proto/wire_format.proto",
     "/third_party/nearby/proto/sharing_enums.proto",
 ]
+rust-version = "1.91"
 
 [dependencies]
 ukey2_rs = { git = "https://beto-core.googlesource.com/beto-core.git", branch = "main" }
