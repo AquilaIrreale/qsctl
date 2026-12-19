@@ -2,6 +2,7 @@
 name = "qsctl"
 version = "0.1.0"
 edition = "2024"
+license = "GPL-3.0-or-later"
 include = [
     "/src",
     "/build.rs",
@@ -10,6 +11,7 @@ include = [
     "/third_party/nearby/connections/implementation/proto/offline_wire_formats.proto",
     "/third_party/nearby/sharing/proto/wire_format.proto",
     "/third_party/nearby/proto/sharing_enums.proto",
+    "/LICENSE",
 ]
 rust-version = "1.91"
 
