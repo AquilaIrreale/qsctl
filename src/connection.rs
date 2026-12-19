@@ -15,8 +15,8 @@ use std::time::Duration;
 use anyhow::{Context, anyhow, bail};
 use crypto_provider_rustcrypto::RustCrypto;
 use prost::Message;
-use rand::Rng;
-use rand::distributions::Alphanumeric;
+use rand::RngExt;
+use rand::distr::Alphanumeric;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{self, TcpStream, ToSocketAddrs};
 use tokio::time::{self, Instant, timeout_at};
@@ -61,7 +61,7 @@ pub struct LocalEndpoint {
 impl LocalEndpoint {
     /// Creates an endpoint with a random id.
     pub fn new(name: impl Into<String>, device_type: DeviceType) -> Self {
-        let id = rand::thread_rng()
+        let id = rand::rng()
             .sample_iter(Alphanumeric)
             .filter(|b| !b.is_ascii_lowercase())
             .take(4)

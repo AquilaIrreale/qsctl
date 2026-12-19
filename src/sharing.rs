@@ -9,7 +9,7 @@ use anyhow::{Context, anyhow, bail};
 use getter_methods::Getters;
 use mime_guess::{Mime, mime};
 use prost::Message;
-use rand::Rng;
+use rand::RngExt;
 use tokio::time;
 use tracing::{debug, info};
 
@@ -211,7 +211,7 @@ fn paired_key_encryption() -> V1Frame {
 
 fn random_bytes(len: usize) -> Vec<u8> {
     let mut bytes = vec![0; len];
-    rand::thread_rng().fill(bytes.as_mut_slice());
+    rand::rng().fill(bytes.as_mut_slice());
     bytes
 }
 
