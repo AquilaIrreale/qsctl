@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    name: Formatting, lints and tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      # Both qsctl's build.rs and ukey2_proto's compile .proto files.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: protoc
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      # Pedantic lints are enabled in Cargo.toml, so they fail the build too.
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  # Separate from the checks above, so it runs even when they fail. It builds
+  # nothing, and the action brings its own toolchain.
+  licenses:
+    name: Dependency licenses
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses
+
+  # Linux is covered by the job above. Elsewhere, compile only, with the
+  # minimum supported Rust version (rust-version in Cargo.toml): build
+  # scripts still run, so dependencies' C code (ring) is compiled too.
+  check:
+    name: Check on ${{ matrix.os }} with the MSRV
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      # Both qsctl's build.rs and ukey2_proto's compile .proto files.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: protoc
+      - name: Install Rust
+        shell: bash
+        run: |
+          msrv=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].rust_version')
+          rustup toolchain install "$msrv" --profile minimal
+          rustup default "$msrv"
+          echo "Checked with Rust $msrv (rust-version in Cargo.toml)" >> "$GITHUB_STEP_SUMMARY"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked
