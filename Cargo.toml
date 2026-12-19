@@ -3,6 +3,10 @@ name = "qsctl"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
+description = "Interact with Quick Share devices from the command line"
+repository = "https://github.com/AquilaIrreale/qsctl"
+keywords = ["quick-share", "nearby-share", "android", "file-transfer", "cli"]
+categories = ["command-line-utilities", "network-programming"]
 include = [
     "/src",
     "/build.rs",
