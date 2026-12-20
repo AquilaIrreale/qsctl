@@ -14,7 +14,8 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Discovery of Quick Share peers advertising themselves over mDNS.
+//! Quick Share over mDNS: discovering the peers that advertise themselves, and
+//! advertising this device.
 //!
 //! Visible Quick Share receivers register a service of type
 //! `_FC9F5ED42C8A._tcp.local.`. The instance name and the `n` TXT record are
@@ -31,7 +32,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD_INDIFFERENT as B64;
 use futures_util::{Stream, StreamExt, future};
 use getter_methods::Getters;
-use mdns_sd::{ResolvedService, ScopedIp, ServiceDaemon, ServiceEvent};
+use mdns_sd::{IfKind, ResolvedService, ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo};
 use tokio::time;
 use tracing::warn;
 
@@ -168,6 +169,60 @@ impl Drop for Scan {
     }
 }
 
+/// This device advertised as a visible Quick Share receiver, until dropped.
+pub struct Advertisement {
+    mdns: ServiceDaemon,
+    fullname: String,
+}
+
+impl Advertisement {
+    /// Advertises the endpoint `endpoint_id`, described by `endpoint_info`, as
+    /// accepting connections on `port`.
+    ///
+    /// Only IPv4 addresses are advertised, matching a listener bound to IPv4.
+    /// Listening on IPv6 too would need a dual-stack socket, whose setup
+    /// differs between platforms.
+    pub fn start(endpoint_id: &str, endpoint_info: &[u8], port: u16) -> anyhow::Result<Self> {
+        let instance = B64.encode(encode_instance_name(endpoint_id)?);
+        let info = B64.encode(endpoint_info);
+        // A host name of our own, so as not to answer for the machine's.
+        let host = format!("qsctl-{}.local.", endpoint_id.to_ascii_lowercase());
+        let mut service = ServiceInfo::new(
+            SERVICE_TYPE,
+            &instance,
+            &host,
+            "",
+            port,
+            &[("n", &*info)][..],
+        )?
+        .enable_addr_auto();
+        service.set_interfaces(vec![IfKind::IPv4]);
+        let fullname = service.get_fullname().to_owned();
+
+        let mdns = ServiceDaemon::new()?;
+        mdns.register(service)?;
+        Ok(Self { mdns, fullname })
+    }
+}
+
+impl Drop for Advertisement {
+    fn drop(&mut self) {
+        let _ = self.mdns.unregister(&self.fullname);
+        let _ = self.mdns.shutdown();
+    }
+}
+
+/// Encodes the instance name for `endpoint_id`, the inverse of
+/// [`parse_instance_name`].
+fn encode_instance_name(endpoint_id: &str) -> anyhow::Result<[u8; 10]> {
+    let id: [u8; 4] = endpoint_id
+        .as_bytes()
+        .try_into()
+        .with_context(|| format!("endpoint id {endpoint_id:?} is not 4 bytes long"))?;
+    let [a, b, c, d] = id;
+    Ok([0x23, a, b, c, d, 0xFC, 0x9F, 0x5E, 0, 0])
+}
+
 /// Fails if the service is not a Quick Share peer.
 impl TryFrom<&ResolvedService> for Peer {
     type Error = anyhow::Error;
@@ -247,6 +302,21 @@ mod tests {
         raw.extend_from_slice(&[0, 0]);
         let instance = B64.encode(&raw);
         assert_eq!(parse_instance_name(&instance).unwrap(), "AB12");
+    }
+
+    #[test]
+    fn encoded_instance_name_parses_back() {
+        let instance = B64.encode(encode_instance_name("XY9Z").unwrap());
+        assert_eq!(parse_instance_name(&instance).unwrap(), "XY9Z");
+    }
+
+    #[test]
+    fn instance_name_needs_a_four_byte_id() {
+        let err = encode_instance_name("ABCDE").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            r#"endpoint id "ABCDE" is not 4 bytes long"#
+        );
     }
 
     #[test]

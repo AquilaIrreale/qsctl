@@ -31,19 +31,17 @@ use std::time::Duration;
 use anyhow::{Context, anyhow, bail};
 use crypto_provider_rustcrypto::RustCrypto;
 use prost::Message;
-use rand::RngExt;
-use rand::distr::Alphanumeric;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{self, TcpStream, ToSocketAddrs};
 use tokio::time::{self, Instant, timeout_at};
 use tracing::debug;
 use ukey2_connections::{
     D2DConnectionContextV1, D2DHandshakeContext, HandleMessageError, HandshakeImplementation,
-    InitiatorD2DHandshakeContext, NextProtocol,
+    InitiatorD2DHandshakeContext, NextProtocol, ServerD2DHandshakeContext,
 };
 
-use crate::endpoint::{DeviceType, encode_endpoint_info};
-use crate::payload::{Reassembler, bytes_payload, file_chunk, file_end};
+use crate::endpoint::{DeviceType, Endpoint, parse_endpoint_info};
+use crate::payload::{Incoming, Reassembler, bytes_payload, file_chunk, file_end};
 use crate::proto::connections::{
     ConnectionRequestFrame, ConnectionResponseFrame, DisconnectionFrame, KeepAliveFrame,
     OfflineFrame, OsInfo, V1Frame, connection_request_frame::Medium,
@@ -62,69 +60,95 @@ const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long each of a peer's addresses gets to accept a connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long the peer gets to complete [`Connection::secure`].
+/// How long the peer gets to send its connection request to
+/// [`Connection::accept`], and to complete [`Connection::secure`].
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How this device introduces itself to peers.
-#[derive(Debug, Clone)]
-pub struct LocalEndpoint {
-    /// 4-character endpoint id, freshly generated for each session.
-    id: String,
-    name: String,
-    device_type: DeviceType,
-}
-
-impl LocalEndpoint {
-    /// Creates an endpoint with a random id.
-    pub fn new(name: impl Into<String>, device_type: DeviceType) -> Self {
-        let id = rand::rng()
-            .sample_iter(Alphanumeric)
-            .filter(|b| !b.is_ascii_lowercase())
-            .take(4)
-            .map(char::from)
-            .collect();
-        Self {
-            id,
-            name: name.into(),
-            device_type,
-        }
-    }
-
-    fn connection_request(&self) -> OfflineFrame {
-        OfflineFrame {
-            version: Some(offline_frame::Version::V1.into()),
-            v1: Some(V1Frame {
-                r#type: Some(v1_frame::FrameType::ConnectionRequest.into()),
-                connection_request: Some(ConnectionRequestFrame {
-                    endpoint_id: Some(self.id.clone()),
-                    endpoint_name: Some(self.name.clone()),
-                    endpoint_info: Some(encode_endpoint_info(self.device_type, &self.name)),
-                    mediums: vec![Medium::WifiLan.into()],
-                    ..Default::default()
-                }),
+/// The connection request by which `local`, the initiator, introduces itself.
+fn connection_request(local: &Endpoint) -> OfflineFrame {
+    OfflineFrame {
+        version: Some(offline_frame::Version::V1.into()),
+        v1: Some(V1Frame {
+            r#type: Some(v1_frame::FrameType::ConnectionRequest.into()),
+            connection_request: Some(ConnectionRequestFrame {
+                endpoint_id: Some(local.id().to_owned()),
+                endpoint_name: local.name().map(str::to_owned),
+                endpoint_info: Some(local.info()),
+                mediums: vec![Medium::WifiLan.into()],
                 ..Default::default()
             }),
-        }
+            ..Default::default()
+        }),
     }
+}
+
+/// The initiator as `request` introduces it. The name comes from the endpoint
+/// info, or failing that from the request's own name field.
+fn endpoint_from_request(request: ConnectionRequestFrame) -> anyhow::Result<Endpoint> {
+    let id = request
+        .endpoint_id
+        .context("connection request without endpoint id")?;
+    let (device_type, name) = request
+        .endpoint_info
+        .as_deref()
+        .and_then(parse_endpoint_info)
+        .unwrap_or((DeviceType::Unknown, None));
+    let name = name.or(request.endpoint_name.filter(|name| !name.is_empty()));
+    Ok(Endpoint::new(id, name, device_type))
+}
+
+/// Which side of the connection we are, deciding how it is secured.
+#[derive(Debug, Clone, Copy)]
+enum Role {
+    /// We connected, and run the handshake as the client.
+    Initiator,
+    /// The peer connected, and we run the handshake as the server.
+    Responder,
 }
 
 /// An open connection to a peer.
 #[derive(Debug)]
 pub struct Connection {
     stream: TcpStream,
+    role: Role,
 }
 
 impl Connection {
     /// Connects to the first of `addrs` that accepts within
     /// [`CONNECT_TIMEOUT`], and sends a connection request introducing `local`.
-    pub async fn open(addrs: impl ToSocketAddrs, local: &LocalEndpoint) -> anyhow::Result<Self> {
+    pub async fn open(addrs: impl ToSocketAddrs, local: &Endpoint) -> anyhow::Result<Self> {
         let stream = connect(addrs, CONNECT_TIMEOUT).await?;
-        let mut connection = Self { stream };
+        let mut connection = Self {
+            stream,
+            role: Role::Initiator,
+        };
         connection
-            .write_message(&local.connection_request())
+            .write_message(&connection_request(local))
             .await
             .context("sending connection request")?;
         Ok(connection)
+    }
+
+    /// Takes a connection a peer opened to us, reading its connection request
+    /// to learn who it is. Gives up if the peer takes longer than
+    /// [`HANDSHAKE_TIMEOUT`].
+    pub async fn accept(stream: TcpStream) -> anyhow::Result<(Self, Endpoint)> {
+        let mut connection = Self {
+            stream,
+            role: Role::Responder,
+        };
+        let request: OfflineFrame = time::timeout(HANDSHAKE_TIMEOUT, connection.read_message())
+            .await
+            .map_err(|_elapsed| {
+                anyhow!("peer sent no connection request within {HANDSHAKE_TIMEOUT:?}")
+            })?
+            .context("receiving connection request")?;
+        let request = request
+            .v1
+            .filter(|v1| v1.r#type == Some(v1_frame::FrameType::ConnectionRequest.into()))
+            .and_then(|v1| v1.connection_request)
+            .context("expected a connection request")?;
+        Ok((connection, endpoint_from_request(request)?))
     }
 
     pub async fn write_message(&mut self, message: &impl Message) -> anyhow::Result<()> {
@@ -135,80 +159,165 @@ impl Connection {
         Ok(M::decode(read_frame(&mut self.stream).await?.as_slice())?)
     }
 
-    /// Runs the UKEY2 handshake as the initiator, then exchanges connection
-    /// responses: the peer's first, accepting the connection, then ours. Gives
-    /// up if the peer takes longer than [`HANDSHAKE_TIMEOUT`].
+    /// Runs the UKEY2 handshake, then exchanges connection responses, each
+    /// side accepting the connection. As the initiator we run the client side
+    /// and read the peer's response before sending ours; as the responder, the
+    /// server side, sending ours first. Gives up if the peer takes longer than
+    /// [`HANDSHAKE_TIMEOUT`].
     pub async fn secure(self) -> anyhow::Result<SecureConnection> {
         self.secure_within(HANDSHAKE_TIMEOUT).await
     }
 
     async fn secure_within(self, timeout: Duration) -> anyhow::Result<SecureConnection> {
-        time::timeout(timeout, self.handshake())
+        let handshake = async {
+            match self.role {
+                Role::Initiator => self.initiate().await,
+                Role::Responder => self.respond().await,
+            }
+        };
+        time::timeout(timeout, handshake)
             .await
             .map_err(|_elapsed| anyhow!("peer did not complete the handshake within {timeout:?}"))?
     }
 
-    async fn handshake(mut self) -> anyhow::Result<SecureConnection> {
-        let mut handshake = InitiatorD2DHandshakeContext::<RustCrypto>::new(
-            HandshakeImplementation::PublicKeyInProtobuf,
-            vec![NextProtocol::Aes256CbcHmacSha256],
-        );
-
-        let client_init = handshake
-            .get_next_handshake_message()
-            .context("no UKEY2 client init to send")?;
-        write_frame(&mut self.stream, &client_init)
-            .await
-            .context("sending UKEY2 client init")?;
-        let server_init = read_frame(&mut self.stream)
-            .await
-            .context("receiving UKEY2 server init")?;
-        if let Err(err) = handshake.handle_handshake_message(&server_init) {
-            if let HandleMessageError::ErrorMessage(alert) = &err {
-                let _ = write_frame(&mut self.stream, alert).await;
-            }
-            bail!("UKEY2 server init rejected: {err}");
-        }
-        let client_finished = handshake
-            .get_next_handshake_message()
-            .context("no UKEY2 client finished to send")?;
-        write_frame(&mut self.stream, &client_finished)
-            .await
-            .context("sending UKEY2 client finished")?;
-
-        let auth_string = handshake
-            .completed_handshake()?
-            .auth_string::<RustCrypto>()
-            .derive_array()
-            .context("deriving UKEY2 auth string")?;
-        let context = handshake.to_connection_context()?;
-
-        let response: OfflineFrame = self
+    async fn initiate(mut self) -> anyhow::Result<SecureConnection> {
+        let (context, auth_string) = ukey2_initiate(&mut self.stream).await?;
+        let response = self
             .read_message()
             .await
             .context("receiving connection response")?;
-        let status = response
-            .v1
-            .and_then(|v1| v1.connection_response)
-            .and_then(|response| response.response)
-            .map(ResponseStatus::try_from);
-        match status {
-            Some(Ok(ResponseStatus::Accept)) => {}
-            Some(Ok(status)) => bail!("peer answered the connection with {status:?}"),
-            Some(Err(_)) | None => bail!("peer sent no valid connection response"),
-        }
+        check_connection_response(response)?;
         self.write_message(&connection_response())
             .await
             .context("sending connection response")?;
+        Ok(self.into_secure(context, auth_string))
+    }
 
-        Ok(SecureConnection {
+    async fn respond(mut self) -> anyhow::Result<SecureConnection> {
+        let (context, auth_string) = ukey2_respond(&mut self.stream).await?;
+        self.write_message(&connection_response())
+            .await
+            .context("sending connection response")?;
+        let response = self
+            .read_message()
+            .await
+            .context("receiving connection response")?;
+        check_connection_response(response)?;
+        Ok(self.into_secure(context, auth_string))
+    }
+
+    fn into_secure(
+        self,
+        context: D2DConnectionContextV1,
+        auth_string: [u8; 32],
+    ) -> SecureConnection {
+        SecureConnection {
             stream: self.stream,
             context,
             auth_string,
             reassembler: Reassembler::default(),
             pending: VecDeque::new(),
-        })
+        }
     }
+}
+
+/// Fails unless `response` is a connection response accepting the connection.
+fn check_connection_response(response: OfflineFrame) -> anyhow::Result<()> {
+    let status = response
+        .v1
+        .and_then(|v1| v1.connection_response)
+        .and_then(|response| response.response)
+        .map(ResponseStatus::try_from);
+    match status {
+        Some(Ok(ResponseStatus::Accept)) => Ok(()),
+        Some(Ok(status)) => bail!("peer answered the connection with {status:?}"),
+        Some(Err(_)) | None => bail!("peer sent no valid connection response"),
+    }
+}
+
+/// Runs the client side of the UKEY2 handshake, returning the derived
+/// connection context and auth string.
+async fn ukey2_initiate(
+    stream: &mut TcpStream,
+) -> anyhow::Result<(D2DConnectionContextV1, [u8; 32])> {
+    let mut handshake = InitiatorD2DHandshakeContext::<RustCrypto>::new(
+        HandshakeImplementation::PublicKeyInProtobuf,
+        vec![NextProtocol::Aes256CbcHmacSha256],
+    );
+
+    let client_init = handshake
+        .get_next_handshake_message()
+        .context("no UKEY2 client init to send")?;
+    write_frame(stream, &client_init)
+        .await
+        .context("sending UKEY2 client init")?;
+    let server_init = read_frame(stream)
+        .await
+        .context("receiving UKEY2 server init")?;
+    if let Err(err) = handshake.handle_handshake_message(&server_init) {
+        send_alert(stream, &err).await;
+        bail!("UKEY2 server init rejected: {err}");
+    }
+    let client_finished = handshake
+        .get_next_handshake_message()
+        .context("no UKEY2 client finished to send")?;
+    write_frame(stream, &client_finished)
+        .await
+        .context("sending UKEY2 client finished")?;
+    ukey2_keys(handshake)
+}
+
+/// Runs the server side of the UKEY2 handshake, returning the derived
+/// connection context and auth string.
+async fn ukey2_respond(
+    stream: &mut TcpStream,
+) -> anyhow::Result<(D2DConnectionContextV1, [u8; 32])> {
+    let mut handshake = ServerD2DHandshakeContext::<RustCrypto>::new(
+        HandshakeImplementation::PublicKeyInProtobuf,
+        &[NextProtocol::Aes256CbcHmacSha256],
+    );
+
+    let client_init = read_frame(stream)
+        .await
+        .context("receiving UKEY2 client init")?;
+    if let Err(err) = handshake.handle_handshake_message(&client_init) {
+        send_alert(stream, &err).await;
+        bail!("UKEY2 client init rejected: {err}");
+    }
+    let server_init = handshake
+        .get_next_handshake_message()
+        .context("no UKEY2 server init to send")?;
+    write_frame(stream, &server_init)
+        .await
+        .context("sending UKEY2 server init")?;
+    let client_finished = read_frame(stream)
+        .await
+        .context("receiving UKEY2 client finished")?;
+    if let Err(err) = handshake.handle_handshake_message(&client_finished) {
+        send_alert(stream, &err).await;
+        bail!("UKEY2 client finished rejected: {err}");
+    }
+    ukey2_keys(handshake)
+}
+
+/// Passes on the alert UKEY2 wants sent for `err`, if any, ignoring failures:
+/// the handshake is failing anyway.
+async fn send_alert(stream: &mut TcpStream, err: &HandleMessageError) {
+    if let HandleMessageError::ErrorMessage(alert) = err {
+        let _ = write_frame(stream, alert).await;
+    }
+}
+
+/// The connection context and auth string of a completed handshake.
+fn ukey2_keys(
+    mut handshake: impl D2DHandshakeContext,
+) -> anyhow::Result<(D2DConnectionContextV1, [u8; 32])> {
+    let auth_string = handshake
+        .completed_handshake()?
+        .auth_string::<RustCrypto>()
+        .derive_array()
+        .context("deriving UKEY2 auth string")?;
+    Ok((handshake.to_connection_context()?, auth_string))
 }
 
 /// A connection past the handshake, whose frames are encrypted.
@@ -281,15 +390,30 @@ impl SecureConnection {
     }
 
     /// Returns the next complete bytes payload from the peer, answering
-    /// keep-alives on the way. Fails with [`PeerClosed`] if the peer hangs up.
+    /// keep-alives on the way and ignoring file chunks. Fails with
+    /// [`PeerClosed`] if the peer hangs up.
     pub async fn receive_bytes(&mut self) -> anyhow::Result<Vec<u8>> {
+        loop {
+            match self.receive().await? {
+                Incoming::Bytes(data) => return Ok(data),
+                Incoming::FileChunk(chunk) => {
+                    debug!(id = chunk.id, "ignoring file chunk");
+                }
+            }
+        }
+    }
+
+    /// Returns the next complete bytes payload or file chunk from the peer,
+    /// answering keep-alives on the way. Fails with [`PeerClosed`] if the peer
+    /// hangs up.
+    pub async fn receive(&mut self) -> anyhow::Result<Incoming> {
         if let Some(data) = self.pending.pop_front() {
-            return Ok(data);
+            return Ok(Incoming::Bytes(data));
         }
         loop {
             let frame = self.read_message().await?;
-            if let Some(data) = self.handle_frame(frame).await? {
-                return Ok(data);
+            if let Some(incoming) = self.handle_frame(frame).await? {
+                return Ok(incoming);
             }
         }
     }
@@ -361,13 +485,20 @@ impl SecureConnection {
         }
 
         debug!("peer did not hang up, disconnecting");
+        self.disconnect().await
+    }
+
+    /// Sends the peer a disconnection frame and closes the connection, without
+    /// waiting for anything more from it.
+    pub async fn disconnect(mut self) -> anyhow::Result<()> {
         self.write_message(&disconnection()).await?;
         self.stream.shutdown().await?;
         Ok(())
     }
 
-    /// Handles one incoming frame, returning a bytes payload it completes.
-    async fn handle_frame(&mut self, frame: OfflineFrame) -> anyhow::Result<Option<Vec<u8>>> {
+    /// Handles one incoming frame, returning a bytes payload it completes or a
+    /// file chunk it carries.
+    async fn handle_frame(&mut self, frame: OfflineFrame) -> anyhow::Result<Option<Incoming>> {
         use v1_frame::FrameType;
 
         let v1 = frame.v1.context("frame without v1 content")?;
@@ -386,11 +517,16 @@ impl SecureConnection {
     }
 
     /// Handles the frames that already arrived, queueing completed payloads.
+    /// File chunks are ignored: we're the one sending files.
     async fn handle_arrived_frames(&mut self) -> anyhow::Result<()> {
         while self.has_arrived()? {
             let frame = self.read_message().await?;
-            if let Some(data) = self.handle_frame(frame).await? {
-                self.pending.push_back(data);
+            match self.handle_frame(frame).await? {
+                Some(Incoming::Bytes(data)) => self.pending.push_back(data),
+                Some(Incoming::FileChunk(chunk)) => {
+                    debug!(id = chunk.id, "ignoring file chunk while sending");
+                }
+                None => {}
             }
         }
         Ok(())
@@ -423,7 +559,6 @@ impl SecureConnection {
     }
 }
 
-/// Turns I/O errors meaning the peer went away into [`PeerClosed`].
 /// Connects to the first of `addrs` that accepts within `timeout`, failing with
 /// the last error otherwise. Like [`TcpStream::connect`], which would wait for
 /// as long as the system does for each address.
@@ -446,6 +581,7 @@ async fn connect(addrs: impl ToSocketAddrs, timeout: Duration) -> io::Result<Tcp
     }))
 }
 
+/// Turns I/O errors meaning the peer went away into [`PeerClosed`].
 fn peer_closed(err: anyhow::Error) -> anyhow::Error {
     match err.downcast_ref::<io::Error>().map(io::Error::kind) {
         Some(
@@ -522,14 +658,14 @@ async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> anyhow::Result<Vec
     Ok(frame)
 }
 
-/// A scripted receiving side to test the client against, over localhost.
+/// Test helpers over localhost: a scripted receiving side to test the client
+/// against, and connections secured by our own code on both ends.
 #[cfg(test)]
 pub mod testing {
     use std::net::SocketAddr;
 
     use tokio::net::TcpListener;
     use tokio::task::{self, JoinHandle};
-    use ukey2_connections::ServerD2DHandshakeContext;
 
     use super::*;
     use crate::proto::connections::payload_transfer_frame::{
@@ -604,7 +740,7 @@ pub mod testing {
             let mut reassembler = Reassembler::default();
             loop {
                 let transfer = self.receive().await?.v1.and_then(|v1| v1.payload_transfer);
-                if let Some(data) = transfer
+                if let Some(Incoming::Bytes(data)) = transfer
                     .map(|t| reassembler.accept(t))
                     .transpose()?
                     .flatten()
@@ -627,23 +763,7 @@ pub mod testing {
             let (mut stream, _) = listener.accept().await?;
             let request = OfflineFrame::decode(read_frame(&mut stream).await?.as_slice())?;
 
-            let mut handshake = ServerD2DHandshakeContext::<RustCrypto>::new(
-                HandshakeImplementation::PublicKeyInProtobuf,
-                &[NextProtocol::Aes256CbcHmacSha256],
-            );
-            handshake.handle_handshake_message(&read_frame(&mut stream).await?)?;
-            write_frame(
-                &mut stream,
-                &handshake.get_next_handshake_message().unwrap(),
-            )
-            .await?;
-            handshake.handle_handshake_message(&read_frame(&mut stream).await?)?;
-            let auth_string = handshake
-                .completed_handshake()?
-                .auth_string::<RustCrypto>()
-                .derive_array()
-                .unwrap();
-            let context = handshake.to_connection_context()?;
+            let (context, auth_string) = ukey2_respond(&mut stream).await?;
 
             write_frame(&mut stream, &response.encode_to_vec()).await?;
             let response = OfflineFrame::decode(read_frame(&mut stream).await?.as_slice())?;
@@ -665,8 +785,8 @@ pub mod testing {
         spawn_responder(connection_response(), script).await
     }
 
-    pub async fn connect(addr: SocketAddr) -> (LocalEndpoint, SecureConnection) {
-        let local = LocalEndpoint::new("qsctl", DeviceType::Laptop);
+    pub async fn connect(addr: SocketAddr) -> (Endpoint, SecureConnection) {
+        let local = Endpoint::local("qsctl", DeviceType::Laptop);
         let connection = Connection::open(addr, &local)
             .await
             .unwrap()
@@ -674,6 +794,36 @@ pub mod testing {
             .await
             .unwrap();
         (local, connection)
+    }
+
+    /// Both ends of a connection over localhost, each secured by our own code.
+    pub struct SecurePair {
+        /// How the initiator introduced itself.
+        pub local: Endpoint,
+        pub initiator: SecureConnection,
+        /// How the responder saw the initiator.
+        pub remote: Endpoint,
+        pub responder: SecureConnection,
+    }
+
+    pub async fn secure_pair() -> SecurePair {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let local = Endpoint::local("qsctl", DeviceType::Laptop);
+        let initiator = async { Connection::open(addr, &local).await?.secure().await };
+        let responder = async {
+            let (stream, _) = listener.accept().await?;
+            let (connection, remote) = Connection::accept(stream).await?;
+            anyhow::Ok((connection.secure().await?, remote))
+        };
+        let (initiator, responder) = tokio::join!(initiator, responder);
+        let (responder, remote) = responder.unwrap();
+        SecurePair {
+            local,
+            initiator: initiator.unwrap(),
+            remote,
+            responder,
+        }
     }
 }
 
@@ -683,8 +833,66 @@ mod tests {
 
     use tokio::sync::oneshot;
 
-    use super::testing::{Peer, PeerView, connect, spawn_accepting_responder, spawn_responder};
+    use super::testing::{
+        Peer, PeerView, SecurePair, connect, secure_pair, spawn_accepting_responder,
+        spawn_responder,
+    };
     use super::*;
+
+    #[tokio::test(flavor = "local")]
+    async fn responder_secures_connection_with_initiator() {
+        let SecurePair {
+            local,
+            mut initiator,
+            remote,
+            mut responder,
+        } = secure_pair().await;
+        assert_eq!(remote.id(), local.id());
+        assert_eq!(remote.name(), Some("qsctl"));
+        assert_eq!(remote.device_type(), DeviceType::Laptop);
+        assert_eq!(initiator.auth_string(), responder.auth_string());
+
+        initiator.send_bytes(b"ping").await.unwrap();
+        assert_eq!(responder.receive_bytes().await.unwrap(), b"ping");
+        responder.send_bytes(b"pong").await.unwrap();
+        assert_eq!(initiator.receive_bytes().await.unwrap(), b"pong");
+    }
+
+    #[tokio::test(flavor = "local")]
+    async fn accept_requires_a_connection_request() {
+        let listener = net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        write_frame(&mut client, &keep_alive_ack(None).encode_to_vec())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let err = Connection::accept(stream).await.unwrap_err();
+        assert_eq!(err.to_string(), "expected a connection request");
+    }
+
+    #[test]
+    fn remote_endpoint_falls_back_to_endpoint_name() {
+        let remote = endpoint_from_request(ConnectionRequestFrame {
+            endpoint_id: Some("AB12".to_owned()),
+            endpoint_name: Some("Phone".to_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(remote.name(), Some("Phone"));
+        assert_eq!(remote.device_type(), DeviceType::Unknown);
+    }
+
+    #[test]
+    fn remote_endpoint_without_info_or_name_is_hidden() {
+        let remote = endpoint_from_request(ConnectionRequestFrame {
+            endpoint_id: Some("AB12".to_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(remote.name(), None);
+    }
 
     #[tokio::test(flavor = "local")]
     async fn secure_connection_with_responder() {
@@ -695,7 +903,7 @@ mod tests {
         .await;
         let (local, mut connection) = connect(addr).await;
 
-        let message = local.connection_request();
+        let message = connection_request(&local);
         connection.write_message(&message).await.unwrap();
         assert_eq!(
             connection.read_message::<OfflineFrame>().await.unwrap(),
@@ -708,7 +916,7 @@ mod tests {
             response,
         } = responder.await.unwrap().unwrap();
         let request = request.v1.unwrap().connection_request.unwrap();
-        assert_eq!(request.endpoint_id.as_deref(), Some(local.id.as_str()));
+        assert_eq!(request.endpoint_id.as_deref(), Some(local.id()));
         assert_eq!(request.endpoint_name.as_deref(), Some("qsctl"));
         assert_eq!(&auth_string, connection.auth_string());
         assert_eq!(response, connection_response());
@@ -933,7 +1141,7 @@ mod tests {
             .unwrap()
             .response = Some(ResponseStatus::Reject.into());
         let (addr, _responder) = spawn_responder(rejection, async |_| Ok(())).await;
-        let local = LocalEndpoint::new("qsctl", DeviceType::Laptop);
+        let local = Endpoint::local("qsctl", DeviceType::Laptop);
         let err = Connection::open(addr, &local)
             .await
             .unwrap()
@@ -971,7 +1179,7 @@ mod tests {
     async fn secure_gives_up_on_a_silent_peer() {
         // The connection is accepted by the system, but nobody answers on it.
         let listener = net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let local = LocalEndpoint::new("qsctl", DeviceType::Laptop);
+        let local = Endpoint::local("qsctl", DeviceType::Laptop);
         let connection = Connection::open(listener.local_addr().unwrap(), &local)
             .await
             .unwrap();
@@ -998,28 +1206,16 @@ mod tests {
         let len = u32::try_from(MAX_FRAME_LEN + 1).unwrap().to_be_bytes();
         assert!(read_frame(&mut len.as_slice()).await.is_err());
     }
-    #[test]
-    fn local_endpoint_id_is_four_alphanumerics() {
-        let local = LocalEndpoint::new("qsctl", DeviceType::Laptop);
-        assert_eq!(local.id.len(), 4);
-        assert!(
-            local
-                .id
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-        );
-    }
 
     #[test]
     fn connection_request_introduces_local_endpoint() {
-        let local = LocalEndpoint::new("qsctl", DeviceType::Laptop);
-        let request = local
-            .connection_request()
+        let local = Endpoint::local("qsctl", DeviceType::Laptop);
+        let request = connection_request(&local)
             .v1
             .unwrap()
             .connection_request
             .unwrap();
-        assert_eq!(request.endpoint_id.as_deref(), Some(local.id.as_str()));
+        assert_eq!(request.endpoint_id.as_deref(), Some(local.id()));
         assert_eq!(request.endpoint_name.as_deref(), Some("qsctl"));
         assert_eq!(request.mediums, [i32::from(Medium::WifiLan)]);
     }

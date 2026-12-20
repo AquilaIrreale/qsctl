@@ -101,16 +101,38 @@ fn chunk_frame(header: PayloadHeader, offset: i64, body: Vec<u8>, last: bool) ->
     }
 }
 
-/// Reassembles incoming bytes payloads from their chunks.
+/// What a payload transfer frame delivers, once handled by a [`Reassembler`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum Incoming {
+    /// A complete bytes payload.
+    Bytes(Vec<u8>),
+    /// One chunk of a file payload, passed on as it arrives.
+    FileChunk(FileChunk),
+}
+
+/// A chunk of a file payload, with sizes checked to be non-negative.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FileChunk {
+    pub id: i64,
+    pub total_size: u64,
+    pub offset: u64,
+    pub body: Vec<u8>,
+    /// Whether this is the last chunk, which carries no data.
+    pub last: bool,
+}
+
+/// Reassembles incoming bytes payloads from their chunks, and passes file
+/// chunks on.
 #[derive(Debug, Default)]
 pub struct Reassembler {
     partial: HashMap<i64, Vec<u8>>,
 }
 
 impl Reassembler {
-    /// Takes in one payload transfer frame, returning a payload once its last
-    /// chunk arrives. Control packets and non-bytes payloads are ignored.
-    pub fn accept(&mut self, frame: PayloadTransferFrame) -> anyhow::Result<Option<Vec<u8>>> {
+    /// Takes in one payload transfer frame, returning a bytes payload once its
+    /// last chunk arrives, or a file chunk at once. Control packets and other
+    /// payload types are ignored.
+    pub fn accept(&mut self, frame: PayloadTransferFrame) -> anyhow::Result<Option<Incoming>> {
         if frame.packet_type != Some(PacketType::Data.into()) {
             return Ok(None);
         }
@@ -118,10 +140,26 @@ impl Reassembler {
             .payload_header
             .context("payload chunk without header")?;
         let id = header.id.context("payload chunk without id")?;
-        if header.r#type != Some(PayloadType::Bytes.into()) {
-            return Ok(None);
-        }
         let chunk = frame.payload_chunk.context("payload frame without chunk")?;
+        let last = chunk.flags.unwrap_or(0) & i32::from(Flags::LastChunk) != 0;
+
+        match header.r#type.map(PayloadType::try_from) {
+            Some(Ok(PayloadType::Bytes)) => {}
+            Some(Ok(PayloadType::File)) => {
+                let total_size = header.total_size.context("file chunk without size")?;
+                let offset = chunk.offset.unwrap_or(0);
+                return Ok(Some(Incoming::FileChunk(FileChunk {
+                    id,
+                    total_size: u64::try_from(total_size)
+                        .with_context(|| format!("payload {id} has size {total_size}"))?,
+                    offset: u64::try_from(offset)
+                        .with_context(|| format!("payload {id} chunk at offset {offset}"))?,
+                    body: chunk.body.unwrap_or_default(),
+                    last,
+                })));
+            }
+            _ => return Ok(None),
+        }
 
         let data = self.partial.entry(id).or_default();
         let offset = chunk.offset.unwrap_or(0);
@@ -136,8 +174,8 @@ impl Reassembler {
             bail!("payload {id} exceeds {MAX_BYTES_PAYLOAD_LEN} bytes");
         }
 
-        if chunk.flags.unwrap_or(0) & i32::from(Flags::LastChunk) != 0 {
-            Ok(self.partial.remove(&id))
+        if last {
+            Ok(self.partial.remove(&id).map(Incoming::Bytes))
         } else {
             Ok(None)
         }
@@ -158,9 +196,44 @@ mod tests {
         let [data, last] = bytes_payload(7, b"hello");
         assert_eq!(reassembler.accept(transfer(data)).unwrap(), None);
         assert_eq!(
-            reassembler.accept(transfer(last)).unwrap().as_deref(),
-            Some(&b"hello"[..])
+            reassembler.accept(transfer(last)).unwrap(),
+            Some(Incoming::Bytes(b"hello".to_vec()))
         );
+    }
+
+    #[test]
+    fn file_chunks_are_passed_on() {
+        let mut reassembler = Reassembler::default();
+        assert_eq!(
+            reassembler
+                .accept(transfer(file_chunk(3, 10, 4, b"data".to_vec())))
+                .unwrap(),
+            Some(Incoming::FileChunk(FileChunk {
+                id: 3,
+                total_size: 10,
+                offset: 4,
+                body: b"data".to_vec(),
+                last: false,
+            }))
+        );
+        assert_eq!(
+            reassembler.accept(transfer(file_end(3, 10))).unwrap(),
+            Some(Incoming::FileChunk(FileChunk {
+                id: 3,
+                total_size: 10,
+                offset: 10,
+                body: Vec::new(),
+                last: true,
+            }))
+        );
+    }
+
+    #[test]
+    fn negative_file_offset_is_rejected() {
+        let mut frame = transfer(file_chunk(3, 10, 0, Vec::new()));
+        frame.payload_chunk.as_mut().unwrap().offset = Some(-1);
+        let err = Reassembler::default().accept(frame).unwrap_err();
+        assert_eq!(err.to_string(), "payload 3 chunk at offset -1");
     }
 
     #[test]
@@ -172,11 +245,11 @@ mod tests {
         reassembler.accept(transfer(b_data)).unwrap();
         assert_eq!(
             reassembler.accept(transfer(b_last)).unwrap(),
-            Some(b"b".to_vec())
+            Some(Incoming::Bytes(b"b".to_vec()))
         );
         assert_eq!(
             reassembler.accept(transfer(a_last)).unwrap(),
-            Some(b"a".to_vec())
+            Some(Incoming::Bytes(b"a".to_vec()))
         );
     }
 

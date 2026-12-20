@@ -17,8 +17,10 @@
 //! Quick Share protocol: sharing frames carried as bytes payloads over a
 //! secure connection.
 
+use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
@@ -26,14 +28,16 @@ use getter_methods::Getters;
 use mime_guess::{Mime, mime};
 use prost::Message;
 use rand::RngExt;
+use tokio::io::AsyncWriteExt;
 use tokio::time;
 use tracing::{debug, info};
 
 use crate::connection::{FileTransfer, SecureConnection};
+use crate::payload::{FileChunk, Incoming};
 use crate::proto::sharing::{
-    FileMetadata, Frame, IntroductionFrame, PairedKeyEncryptionFrame, PairedKeyResultFrame,
-    V1Frame, connection_response_frame, file_metadata, frame, paired_key_result_frame,
-    v1_frame::FrameType,
+    ConnectionResponseFrame, FileMetadata, Frame, IntroductionFrame, PairedKeyEncryptionFrame,
+    PairedKeyResultFrame, V1Frame, connection_response_frame, file_metadata, frame,
+    paired_key_result_frame, v1_frame::FrameType,
 };
 
 /// Length of a real `signed_data`, an ECDSA signature in DER form.
@@ -54,8 +58,9 @@ impl Session {
     ///
     /// Without account certificates there is nothing real to prove, so this
     /// sends random data and reports being unable to verify the peer. The peer
-    /// then treats us as an unknown device, which is enough to share with anyone
-    /// accepting from everyone.
+    /// then treats us as an unknown device, which is enough to send to devices
+    /// visible to everyone. When receiving, we're the device visible to
+    /// everyone, so the same holds the other way round.
     ///
     /// Gives up if the peer takes longer than [`PAIRED_KEY_TIMEOUT`].
     pub async fn start(connection: SecureConnection) -> anyhow::Result<Self> {
@@ -172,9 +177,92 @@ impl Session {
         Ok(())
     }
 
+    /// Waits for the peer's introduction, returning what it offers.
+    pub async fn receive_introduction(&mut self) -> anyhow::Result<Introduction> {
+        let introduction = self
+            .receive(FrameType::Introduction)
+            .await?
+            .introduction
+            .context("introduction frame without content")?;
+        let files = introduction
+            .file_metadata
+            .into_iter()
+            .map(IncomingFile::from_metadata)
+            .collect::<anyhow::Result<_>>()?;
+        Ok(Introduction {
+            files,
+            unsupported: introduction.text_metadata.len()
+                + introduction.wifi_credentials_metadata.len()
+                + introduction.app_metadata.len()
+                + introduction.stream_metadata.len(),
+        })
+    }
+
+    /// Answers the peer's introduction with `status`.
+    pub async fn respond(
+        &mut self,
+        status: connection_response_frame::Status,
+    ) -> anyhow::Result<()> {
+        self.send(V1Frame {
+            r#type: Some(FrameType::Response.into()),
+            connection_response: Some(ConnectionResponseFrame {
+                status: Some(status.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .context("answering the introduction")
+    }
+
+    /// Receives the contents of `files`, offered in the introduction and
+    /// accepted, as new files in `dir`, returning their paths. A name already
+    /// taken in `dir` gets a number added rather than being replaced.
+    pub async fn receive_files(
+        &mut self,
+        files: &[IncomingFile],
+        dir: &Path,
+    ) -> anyhow::Result<Vec<PathBuf>> {
+        let mut receivers: HashMap<i64, FileReceiver> = files
+            .iter()
+            .map(|file| (file.payload_id, FileReceiver::new(file)))
+            .collect();
+        if receivers.len() != files.len() {
+            bail!("peer offered several files under the same payload id");
+        }
+
+        let mut saved = Vec::new();
+        while saved.len() < files.len() {
+            match self.connection.receive().await? {
+                Incoming::Bytes(bytes) => {
+                    let frame = decode_frame(&bytes)?;
+                    debug!(
+                        "ignoring {} while receiving files",
+                        describe_frame_type(frame.r#type)
+                    );
+                }
+                Incoming::FileChunk(chunk) => {
+                    let receiver = receivers
+                        .get_mut(&chunk.id)
+                        .with_context(|| format!("peer sent unannounced payload {}", chunk.id))?;
+                    if let Some(path) = receiver.write(chunk, dir).await? {
+                        info!("Received {}", path.display());
+                        saved.push(path);
+                    }
+                }
+            }
+        }
+        Ok(saved)
+    }
+
     /// Ends the session, closing the connection.
     pub async fn close(self) -> anyhow::Result<()> {
         self.connection.close().await
+    }
+
+    /// Ends the session at once, telling the peer we're disconnecting.
+    pub async fn disconnect(self) -> anyhow::Result<()> {
+        self.connection.disconnect().await
     }
 
     async fn send(&mut self, frame: V1Frame) -> anyhow::Result<()> {
@@ -202,14 +290,189 @@ impl Session {
 
     /// Receives the next sharing frame, failing if the peer cancelled.
     async fn receive_frame(&mut self) -> anyhow::Result<V1Frame> {
-        let bytes = self.connection.receive_bytes().await?;
-        let frame = Frame::decode(bytes.as_slice())?
-            .v1
-            .context("sharing frame without v1 content")?;
-        if frame.r#type == Some(FrameType::Cancel.into()) {
-            bail!("peer cancelled the transfer");
+        decode_frame(&self.connection.receive_bytes().await?)
+    }
+}
+
+/// Decodes a sharing frame from a bytes payload, failing if the peer cancelled.
+fn decode_frame(bytes: &[u8]) -> anyhow::Result<V1Frame> {
+    let frame = Frame::decode(bytes)?
+        .v1
+        .context("sharing frame without v1 content")?;
+    if frame.r#type == Some(FrameType::Cancel.into()) {
+        bail!("peer cancelled the transfer");
+    }
+    Ok(frame)
+}
+
+/// What the peer offers in its introduction.
+#[derive(Debug)]
+pub struct Introduction {
+    pub files: Vec<IncomingFile>,
+    /// How many texts, Wi-Fi networks, apps and streams were offered, which
+    /// can't be received yet.
+    pub unsupported: usize,
+}
+
+/// A file the peer offers.
+#[derive(Debug, Clone, Getters)]
+pub struct IncomingFile {
+    /// Name to save the file under: the peer's, made safe by
+    /// [`safe_file_name`].
+    name: String,
+    size: u64,
+    /// Id of the payload that will carry the file's contents.
+    #[getters(skip)]
+    payload_id: i64,
+}
+
+impl IncomingFile {
+    fn from_metadata(metadata: FileMetadata) -> anyhow::Result<Self> {
+        let offered = metadata.name.unwrap_or_default();
+        let name =
+            safe_file_name(&offered).with_context(|| format!("unusable file name {offered:?}"))?;
+        let size = metadata
+            .size
+            .with_context(|| format!("{name} offered without a size"))?;
+        Ok(Self {
+            size: u64::try_from(size).with_context(|| format!("{name} has size {size}"))?,
+            payload_id: metadata
+                .payload_id
+                .with_context(|| format!("{name} offered without a payload id"))?,
+            name,
+        })
+    }
+}
+
+/// Makes a file name from the peer safe to create in the receiving
+/// directory. Keeps only its last path component, split on this platform's
+/// separators, and refuses names that have none, such as `..` or `dir/..`.
+///
+/// Otherwise names follow this platform's own rules. On Unix only NUL can't be
+/// part of a name, and is replaced with `_`. On Windows the
+/// `sanitize-filename` crate replaces the characters it forbids, device names
+/// such as `CON`, and trailing dots and spaces, and truncates names to 255
+/// bytes. On Unix names aren't shortened: one too long for the file system
+/// fails to be created.
+fn safe_file_name(name: &str) -> Option<String> {
+    let name = Path::new(name).file_name()?.to_str()?;
+    #[cfg(windows)]
+    let name = sanitize_filename::sanitize_with_options(
+        name,
+        sanitize_filename::Options {
+            windows: true,
+            truncate: true,
+            replacement: "_",
+        },
+    );
+    #[cfg(not(windows))]
+    let name = name.replace('\0', "_");
+    Some(name)
+}
+
+/// Most names tried for a file before giving up, `name` included.
+const MAX_NAME_ATTEMPTS: usize = 1000;
+
+/// Creates a new file in `dir` named `name`, or the first free one of
+/// `stem (1).ext`, `stem (2).ext` and so on, never opening an existing file.
+async fn create_unique(dir: &Path, name: &str) -> anyhow::Result<(tokio::fs::File, PathBuf)> {
+    for candidate in candidate_names(name).take(MAX_NAME_ATTEMPTS) {
+        let path = dir.join(candidate);
+        let created = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .await;
+        match created {
+            Ok(file) => return Ok((file, path)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err).with_context(|| format!("creating {}", path.display())),
         }
-        Ok(frame)
+    }
+    bail!("no free name for {name} in {}", dir.display())
+}
+
+/// `name`, then `stem (1).ext`, `stem (2).ext` and so on. A leading dot doesn't
+/// start an extension: `.profile` becomes `.profile (1)`.
+fn candidate_names(name: &str) -> impl Iterator<Item = String> + '_ {
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, Some(extension)),
+        _ => (name, None),
+    };
+    std::iter::once(name.to_owned()).chain((1..).map(move |n| match extension {
+        Some(extension) => format!("{stem} ({n}).{extension}"),
+        None => format!("{stem} ({n})"),
+    }))
+}
+
+/// The receiving end of one file payload, which creates the file on the first
+/// chunk.
+#[derive(Debug)]
+struct FileReceiver<'a> {
+    file: &'a IncomingFile,
+    output: Option<(tokio::fs::File, PathBuf)>,
+    written: u64,
+    done: bool,
+}
+
+impl<'a> FileReceiver<'a> {
+    fn new(file: &'a IncomingFile) -> Self {
+        Self {
+            file,
+            output: None,
+            written: 0,
+            done: false,
+        }
+    }
+
+    /// Writes `chunk` to the file in `dir`, after checking it continues the
+    /// file as announced. Returns the file's path once its last chunk arrives.
+    async fn write(&mut self, chunk: FileChunk, dir: &Path) -> anyhow::Result<Option<PathBuf>> {
+        let IncomingFile { name, size, .. } = self.file;
+        if self.done {
+            bail!("{name}: peer sent more after the last chunk");
+        }
+        if chunk.total_size != *size {
+            bail!(
+                "{name}: peer is sending {} bytes, announced {size}",
+                chunk.total_size
+            );
+        }
+        if chunk.offset != self.written {
+            bail!(
+                "{name}: chunk at offset {}, expected {}",
+                chunk.offset,
+                self.written
+            );
+        }
+        let len = chunk.body.len() as u64;
+        if self.written + len > *size {
+            bail!("{name}: peer sent more than the {size} bytes announced");
+        }
+
+        let (file, path) = match &mut self.output {
+            Some(output) => output,
+            None => self.output.insert(create_unique(dir, name).await?),
+        };
+        file.write_all(&chunk.body)
+            .await
+            .with_context(|| format!("writing {}", path.display()))?;
+        self.written += len;
+
+        if !chunk.last {
+            return Ok(None);
+        }
+        if self.written != *size {
+            bail!(
+                "{name}: peer ended the file after {} of {size} bytes",
+                self.written
+            );
+        }
+        file.flush()
+            .await
+            .with_context(|| format!("writing {}", path.display()))?;
+        self.done = true;
+        Ok(Some(path.clone()))
     }
 }
 
@@ -334,9 +597,298 @@ fn describe_frame_type(frame_type: Option<i32>) -> String {
 mod tests {
     use std::net::SocketAddr;
 
+    use tempfile::TempDir;
+
     use super::*;
-    use crate::connection::testing::{Peer, connect, spawn_accepting_responder};
-    use crate::proto::sharing::ConnectionResponseFrame;
+    use crate::connection::testing::{
+        Peer, SecurePair, connect, secure_pair, spawn_accepting_responder,
+    };
+    use crate::proto::sharing::TextMetadata;
+
+    /// Sessions on both ends of a fresh connection, sender first, as if past
+    /// the paired key exchange.
+    async fn session_pair() -> (Session, Session) {
+        let SecurePair {
+            initiator,
+            responder,
+            ..
+        } = secure_pair().await;
+        (
+            Session {
+                connection: initiator,
+            },
+            Session {
+                connection: responder,
+            },
+        )
+    }
+
+    /// The file named `name` holding `contents`, in a new directory.
+    fn outgoing_file(name: &str, contents: &[u8]) -> (TempDir, OutgoingFile) {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(name);
+        fs::write(&path, contents).unwrap();
+        let file = OutgoingFile::from_path(path).unwrap();
+        (dir, file)
+    }
+
+    /// How `file` looks to the receiving side once introduced.
+    fn incoming(file: &OutgoingFile) -> IncomingFile {
+        IncomingFile::from_metadata(file.metadata().unwrap()).unwrap()
+    }
+
+    /// Introduces `files` from `sender` while `receiver` answers with
+    /// `status`, returning both sides' results.
+    async fn introduce(
+        sender: &mut Session,
+        receiver: &mut Session,
+        files: &[OutgoingFile],
+        status: connection_response_frame::Status,
+    ) -> (anyhow::Result<()>, anyhow::Result<Introduction>) {
+        let introduction = async {
+            let introduction = receiver.receive_introduction().await?;
+            receiver.respond(status).await?;
+            Ok(introduction)
+        };
+        tokio::join!(sender.introduce(files), introduction)
+    }
+
+    #[tokio::test(flavor = "local")]
+    async fn introduction_is_received_and_accepted() {
+        let (mut sender, mut receiver) = session_pair().await;
+        let (_dir, file) = outgoing_file("notes.txt", b"hello");
+
+        let (sent, introduction) = Box::pin(introduce(
+            &mut sender,
+            &mut receiver,
+            std::slice::from_ref(&file),
+            connection_response_frame::Status::Accept,
+        ))
+        .await;
+        sent.unwrap();
+        let introduction = introduction.unwrap();
+        let [offered] = introduction.files.as_slice() else {
+            panic!("expected one file, got {:?}", introduction.files);
+        };
+        assert_eq!(offered.name(), "notes.txt");
+        assert_eq!(offered.size(), 5);
+        assert_eq!(offered.payload_id, file.payload_id);
+        assert_eq!(introduction.unsupported, 0);
+    }
+
+    #[tokio::test(flavor = "local")]
+    async fn declined_introduction_is_reported_to_sender() {
+        let (mut sender, mut receiver) = session_pair().await;
+        let (_dir, file) = outgoing_file("notes.txt", b"hello");
+
+        let (sent, introduction) = Box::pin(introduce(
+            &mut sender,
+            &mut receiver,
+            &[file],
+            connection_response_frame::Status::UnsupportedAttachmentType,
+        ))
+        .await;
+        introduction.unwrap();
+        sent.unwrap_err();
+    }
+
+    #[tokio::test(flavor = "local")]
+    async fn texts_are_counted_as_unsupported() {
+        let (mut sender, mut receiver) = session_pair().await;
+        let introduction = V1Frame {
+            r#type: Some(FrameType::Introduction.into()),
+            introduction: Some(IntroductionFrame {
+                text_metadata: vec![TextMetadata::default()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        sender.send(introduction).await.unwrap();
+
+        let introduction = receiver.receive_introduction().await.unwrap();
+        assert!(introduction.files.is_empty());
+        assert_eq!(introduction.unsupported, 1);
+    }
+
+    #[tokio::test(flavor = "local")]
+    async fn files_are_received_into_the_directory() {
+        let (mut sender, mut receiver) = session_pair().await;
+        let contents: Vec<u8> = (0..=u8::MAX).cycle().take(1_500_000).collect();
+        let (_src, big) = outgoing_file("big.bin", &contents);
+        let (_src2, empty) = outgoing_file("empty", b"");
+        let files = [big, empty];
+        let offered: Vec<_> = files.iter().map(incoming).collect();
+        let dir = TempDir::new().unwrap();
+
+        let (sent, saved) = tokio::join!(
+            sender.send_contents(&files, |_, _| {}),
+            receiver.receive_files(&offered, dir.path())
+        );
+        sent.unwrap();
+        assert_eq!(
+            saved.unwrap(),
+            [dir.path().join("big.bin"), dir.path().join("empty")]
+        );
+        assert_eq!(fs::read(dir.path().join("big.bin")).unwrap(), contents);
+        assert_eq!(fs::read(dir.path().join("empty")).unwrap(), b"");
+    }
+
+    #[tokio::test(flavor = "local")]
+    async fn taken_names_are_numbered() {
+        let (mut sender, mut receiver) = session_pair().await;
+        let (_src, file) = outgoing_file("notes.txt", b"new");
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("notes.txt"), b"old").unwrap();
+        fs::write(dir.path().join("notes (1).txt"), b"older").unwrap();
+        let offered = [incoming(&file)];
+        let files = [file];
+
+        let (sent, saved) = tokio::join!(
+            sender.send_contents(&files, |_, _| {}),
+            receiver.receive_files(&offered, dir.path())
+        );
+        sent.unwrap();
+        assert_eq!(saved.unwrap(), [dir.path().join("notes (2).txt")]);
+        assert_eq!(fs::read(dir.path().join("notes.txt")).unwrap(), b"old");
+        assert_eq!(
+            fs::read(dir.path().join("notes (1).txt")).unwrap(),
+            b"older"
+        );
+        assert_eq!(fs::read(dir.path().join("notes (2).txt")).unwrap(), b"new");
+    }
+
+    /// Has `sender` send `contents` as payload `id` claiming `size` bytes,
+    /// while `receiver` expects `offered`, returning the receiver's error.
+    async fn receive_error(id: i64, contents: &[u8], size: u64, offered: IncomingFile) -> String {
+        let (mut sender, mut receiver) = session_pair().await;
+        let dir = TempDir::new().unwrap();
+        let sent = async {
+            // The receiver may hang up before the end: only its side matters.
+            let _ = sender
+                .connection
+                .send_file(id, contents, size, |_| {})
+                .await;
+        };
+        let offered = [offered];
+        let ((), saved) = tokio::join!(sent, receiver.receive_files(&offered, dir.path()));
+        format!("{:#}", saved.unwrap_err())
+    }
+
+    fn offered(size: u64) -> IncomingFile {
+        IncomingFile {
+            name: "notes.txt".to_owned(),
+            size,
+            payload_id: 1,
+        }
+    }
+
+    #[tokio::test(flavor = "local")]
+    async fn size_differing_from_introduction_is_rejected() {
+        assert_eq!(
+            receive_error(1, b"hello", 5, offered(3)).await,
+            "notes.txt: peer is sending 5 bytes, announced 3"
+        );
+    }
+
+    #[tokio::test(flavor = "local")]
+    async fn unannounced_payload_is_rejected() {
+        assert_eq!(
+            receive_error(2, b"hello", 5, offered(5)).await,
+            "peer sent unannounced payload 2"
+        );
+    }
+
+    #[tokio::test(flavor = "local")]
+    async fn cancellation_stops_receiving() {
+        let (mut sender, mut receiver) = session_pair().await;
+        let dir = TempDir::new().unwrap();
+        let cancel = V1Frame {
+            r#type: Some(FrameType::Cancel.into()),
+            ..Default::default()
+        };
+        sender.send(cancel).await.unwrap();
+
+        let err = receiver
+            .receive_files(&[offered(5)], dir.path())
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "peer cancelled the transfer");
+    }
+
+    #[test]
+    fn file_names_are_made_safe() {
+        assert_eq!(
+            safe_file_name("../../etc/passwd").as_deref(),
+            Some("passwd")
+        );
+        assert_eq!(safe_file_name("dir/").as_deref(), Some("dir"));
+        for unusable in ["", ".", "..", "/", "dir/.."] {
+            assert_eq!(safe_file_name(unusable), None, "{unusable:?}");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn file_names_keep_what_unix_allows() {
+        // A backslash is part of the name here, not a separator.
+        for name in [r"C:\Users\x\a.txt", "a\nb\x1b[31mc", "  spaced  "] {
+            assert_eq!(safe_file_name(name).as_deref(), Some(name));
+        }
+        assert_eq!(safe_file_name("a\0b").as_deref(), Some("a_b"));
+        let long = "x".repeat(300);
+        assert_eq!(safe_file_name(&long), Some(long));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn file_names_follow_windows_rules() {
+        assert_eq!(
+            safe_file_name(r"C:\Users\x\a.txt").as_deref(),
+            Some("a.txt")
+        );
+        assert_eq!(safe_file_name(r"..\..\a.txt").as_deref(), Some("a.txt"));
+        // Then the sanitize-filename crate applies Windows' rules.
+        assert_eq!(safe_file_name("a:b.txt").as_deref(), Some("a_b.txt"));
+    }
+
+    #[test]
+    fn unusable_file_name_is_refused() {
+        let err = IncomingFile::from_metadata(FileMetadata {
+            name: Some("..".to_owned()),
+            size: Some(1),
+            payload_id: Some(1),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), r#"unusable file name "..""#);
+    }
+
+    #[test]
+    fn negative_file_size_is_refused() {
+        let err = IncomingFile::from_metadata(FileMetadata {
+            name: Some("a".to_owned()),
+            size: Some(-1),
+            payload_id: Some(1),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "a has size -1");
+    }
+
+    #[test]
+    fn candidate_names_are_numbered_before_the_extension() {
+        let names = |name| candidate_names(name).take(3).collect::<Vec<_>>();
+        assert_eq!(names("a.txt"), ["a.txt", "a (1).txt", "a (2).txt"]);
+        assert_eq!(
+            names("a.tar.gz"),
+            ["a.tar.gz", "a.tar (1).gz", "a.tar (2).gz"]
+        );
+        assert_eq!(names("README"), ["README", "README (1)", "README (2)"]);
+        assert_eq!(
+            names(".profile"),
+            [".profile", ".profile (1)", ".profile (2)"]
+        );
+    }
 
     async fn peer_send(peer: &mut Peer, frame: V1Frame) -> anyhow::Result<()> {
         peer.send_bytes(
@@ -422,16 +974,10 @@ mod tests {
 
     #[test]
     fn outgoing_file_describes_path() {
-        let path = std::env::temp_dir().join(format!("qsctl-test-{}.jpg", rand::random::<u32>()));
-        fs::write(&path, b"not really a jpeg").unwrap();
-        let file = OutgoingFile::from_path(&path);
-        fs::remove_file(&path).unwrap();
+        let (_dir, file) = outgoing_file("photo.jpg", b"not really a jpeg");
 
-        let metadata = file.unwrap().metadata().unwrap();
-        assert_eq!(
-            metadata.name,
-            Some(path.file_name().unwrap().to_string_lossy().into_owned())
-        );
+        let metadata = file.metadata().unwrap();
+        assert_eq!(metadata.name.as_deref(), Some("photo.jpg"));
         assert_eq!(metadata.size, Some(17));
         assert_eq!(metadata.mime_type.as_deref(), Some("image/jpeg"));
         assert_eq!(metadata.r#type, Some(file_metadata::Type::Image.into()));
@@ -439,7 +985,8 @@ mod tests {
 
     #[test]
     fn outgoing_file_rejects_directories() {
-        let err = OutgoingFile::from_path(std::env::temp_dir()).unwrap_err();
+        let dir = TempDir::new().unwrap();
+        let err = OutgoingFile::from_path(dir.path()).unwrap_err();
         assert!(err.to_string().ends_with("is not a regular file"));
     }
 
@@ -512,9 +1059,7 @@ mod tests {
 
     #[tokio::test(flavor = "local")]
     async fn files_are_sent_under_their_payload_ids() {
-        let path = std::env::temp_dir().join(format!("qsctl-test-{}.txt", rand::random::<u32>()));
-        fs::write(&path, b"hello").unwrap();
-        let file = OutgoingFile::from_path(&path).unwrap();
+        let (_dir, file) = outgoing_file("notes.txt", b"hello");
         let payload_id = file.payload_id;
         let (addr, responder) = spawn_accepting_responder(async move |peer| {
             assert_eq!(peer.receive_file().await?, (payload_id, b"hello".to_vec()));
@@ -524,20 +1069,17 @@ mod tests {
         let mut session = session(addr).await;
 
         let mut sent_bytes = 0;
-        let sent = session
+        session
             .send_contents(&[file], |_, len| sent_bytes += len)
-            .await;
-        fs::remove_file(&path).unwrap();
-        sent.unwrap();
+            .await
+            .unwrap();
         assert_eq!(sent_bytes, 5);
         responder.await.unwrap().unwrap();
     }
 
     #[tokio::test(flavor = "local")]
     async fn cancellation_stops_sending() {
-        let path = std::env::temp_dir().join(format!("qsctl-test-{}.bin", rand::random::<u32>()));
-        fs::write(&path, vec![0; 16 * 1024 * 1024]).unwrap();
-        let file = OutgoingFile::from_path(&path).unwrap();
+        let (_dir, file) = outgoing_file("big.bin", &vec![0; 16 * 1024 * 1024]);
         let (addr, _responder) = spawn_accepting_responder(async |peer| {
             peer.receive().await?;
             peer_send(
@@ -554,11 +1096,10 @@ mod tests {
         .await;
         let mut session = session(addr).await;
 
-        let sent = session
+        let err = session
             .send_contents(std::slice::from_ref(&file), |_, _| {})
-            .await;
-        fs::remove_file(&path).unwrap();
-        let err = sent.unwrap_err();
+            .await
+            .unwrap_err();
         assert_eq!(
             format!("{err:#}"),
             format!("sending {}: peer cancelled the transfer", file.name)
