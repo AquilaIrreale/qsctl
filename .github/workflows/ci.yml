@@ -44,11 +44,11 @@ jobs:
         with:
           command: check licenses
 
-  # Linux is covered by the job above. Elsewhere, compile only, with the
-  # minimum supported Rust version (rust-version in Cargo.toml): build
-  # scripts still run, so dependencies' C code (ring) is compiled too.
-  check:
-    name: Check on ${{ matrix.os }} with the MSRV
+  # Linux is covered by the job above. Elsewhere, run the tests with the
+  # minimum supported Rust version (rust-version in Cargo.toml), which also
+  # compiles dependencies' C code (ring) and platform-specific code.
+  test:
+    name: Tests on ${{ matrix.os }} with the MSRV
     strategy:
       fail-fast: false
       matrix:
@@ -68,6 +68,6 @@ jobs:
           msrv=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].rust_version')
           rustup toolchain install "$msrv" --profile minimal
           rustup default "$msrv"
-          echo "Checked with Rust $msrv (rust-version in Cargo.toml)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Tested with Rust $msrv (rust-version in Cargo.toml)" >> "$GITHUB_STEP_SUMMARY"
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --locked
+      - run: cargo test --locked
