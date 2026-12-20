@@ -1048,7 +1048,8 @@ mod tests {
         .await;
         let (_, mut connection) = connect(addr).await;
 
-        let size = FILE_CHUNK_LEN * 4;
+        let total_chunks = 16;
+        let size = FILE_CHUNK_LEN * total_chunks;
         let contents = GatedReader {
             data: io::Cursor::new(vec![0; usize::try_from(size).unwrap()]),
             gate: Some(gate),
@@ -1059,7 +1060,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(transfer, FileTransfer::Interrupted);
-        assert_eq!(chunks, 2);
+        // The payload is noticed only once it has arrived, which may take a
+        // few more chunks after the peer sent it (on Windows, for one).
+        assert!((2..total_chunks).contains(&chunks), "sent {chunks} chunks");
         assert_eq!(connection.receive_bytes().await.unwrap(), b"stop");
         drop(connection);
         responder.await.unwrap().unwrap();

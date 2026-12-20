@@ -847,8 +847,10 @@ mod tests {
             Some("a.txt")
         );
         assert_eq!(safe_file_name(r"..\..\a.txt").as_deref(), Some("a.txt"));
+        // A drive-relative path: `C:` is a prefix, not part of the name.
+        assert_eq!(safe_file_name("C:a.txt").as_deref(), Some("a.txt"));
         // Then the sanitize-filename crate applies Windows' rules.
-        assert_eq!(safe_file_name("a:b.txt").as_deref(), Some("a_b.txt"));
+        assert_eq!(safe_file_name("a?b.txt").as_deref(), Some("a_b.txt"));
     }
 
     #[test]
